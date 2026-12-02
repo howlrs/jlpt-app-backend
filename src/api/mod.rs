@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod answers;
+pub mod billing;
 pub mod evaluate;
 pub mod initial;
 pub mod meta;

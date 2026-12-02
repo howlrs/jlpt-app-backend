@@ -87,6 +87,31 @@ struct User {
 
 ---
 
+### `entitlements` コレクション
+
+購入した権利。ドキュメントキーは user_id（JWT の `user_id` と同じ値）。いまは広告非表示（買い切り）だけ。
+`POST /api/billing/confirm` と Stripe Webhook が書き、サインインと `/api/billing/*` が読む。
+
+```rust
+struct Entitlement {
+    user_id: String,
+    ad_free: bool,                       // 返金などで取り消すときは false にする（checkout_session_id は残す）
+    source: String,                      // "stripe"
+    checkout_session_id: Option<String>, // cs_...
+    payment_intent_id: Option<String>,   // pi_...
+    amount_total: Option<i64>,           // 最小通貨単位（JPY なら円）
+    currency: Option<String>,            // "jpy"
+    granted_at: DateTime<Utc>,
+}
+```
+
+Checkout Session は返金後も `paid` のままなので、`ad_free=false` で同じ `checkout_session_id` の記録があれば、その購入では付与し直さない
+（confirm は 403、Webhook は受け流す）。別の新しい購入なら上書きする。
+取り消しはその利用者の次のサインイン（最長24時間後）から反映される。ただし端末に記憶した広告非表示（frontend の `jlpt:ad-free`）は、
+その端末で別のアカウントにサインインするかログアウトするまで残る。
+
+---
+
 ### `votes` コレクション
 
 問題評価データ。

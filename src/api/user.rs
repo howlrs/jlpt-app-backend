@@ -50,7 +50,7 @@ fn is_valid_email(email: &str) -> bool {
 }
 
 /// httpOnly Cookie を構築する
-fn build_auth_cookie(token: &str) -> Cookie<'static> {
+pub(crate) fn build_auth_cookie(token: &str) -> Cookie<'static> {
     let is_production = std::env::var("FRONTEND_URL")
         .map(|u| u.starts_with("https://"))
         .unwrap_or(false);
@@ -237,8 +237,13 @@ pub async fn signin(
         user.user_id.clone()
     };
 
+    // 広告非表示の購入状況 (読めなくてもサインインは止めない)
+    let ad_free =
+        crate::models::entitlement::is_ad_free_or_false(&db, &effective_user_id).await;
+
     // クレーム発行
-    let claims = Claims::new(effective_user_id.clone(), user.email.clone(), role.clone());
+    let claims = Claims::new(effective_user_id.clone(), user.email.clone(), role.clone())
+        .with_ad_free(ad_free);
 
     let to_token = match claims.to_token() {
         Ok(token) => token,
@@ -269,6 +274,7 @@ pub async fn signin(
                 "user_id": effective_user_id,
                 "email": user.email,
                 "role": role,
+                "ad_free": ad_free,
             })),
             None,
         ),
@@ -284,6 +290,7 @@ pub async fn auth_me(claims: Claims) -> impl IntoResponse {
             "user_id": claims.user_id,
             "email": claims.email,
             "role": claims.role,
+            "ad_free": claims.ad_free,
         })),
         None,
     )

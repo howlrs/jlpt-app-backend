@@ -17,7 +17,14 @@
 | `FRONTEND_URL` | No | CORS許可オリジン | `https://jlpt.howlrs.net` |
 | `PORT` | No | サーバーポート | 8080 |
 | `ADMIN_EMAILS` | No | 管理者メールアドレス（カンマ区切り） | - |
+| `STRIPE_API_KEY` | No | Stripe の制限付きキー（`rk_live_...` / サンドボックスは `rk_test_...`）。権限は Checkout Sessions: 書き込み、Prices: 読み取り のみ。シークレットキー（`sk_`）は使わない | - |
+| `STRIPE_WEBHOOK_SECRET` | No | Webhook エンドポイントの署名シークレット（`whsec_...`） | - |
+| `STRIPE_PRICE_ID` | No | 広告非表示の買い切り価格（`price_...`、type=one_time） | - |
 | `QUESTION_DATASET` | No | 配信する問題データセット。`new_level_20260529` などを指定するとその dataset のみ配信。未設定または `legacy` で現行問題に戻す | `legacy` |
+
+> **購入機能:** `STRIPE_*` の3つがそろうまで、広告非表示の購入は受け付けない（`/api/billing/offer` が `available: false`）。
+> Webhook のエンドポイントは `https://<backend の URL>/api/billing/webhook`、イベントは
+> `checkout.session.completed` と `checkout.session.async_payment_succeeded`。
 
 > **注意:** サインアップは全てのユーザーに開放されています。`ADMIN_EMAILS` は管理者ロールの制御のみに使用されます。
 
