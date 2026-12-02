@@ -13,6 +13,7 @@ use tokio_stream::StreamExt;
 
 use crate::{
     api::utils::response_handler,
+    common::state::AppState,
     models::claim::Claims,
     models::question::Question,
 };
@@ -69,11 +70,11 @@ pub struct HistoryQuery {
 /// POST /api/answers
 pub async fn record_answer(
     claims: Claims,
-    State(db): State<Arc<crate::common::database::Database>>,
+    State(state): State<AppState>,
     Json(body): Json<RecordAnswerRequest>,
 ) -> impl IntoResponse {
-    // Fetch the question from Firestore
-    let question: Question = match db.read::<Question>("questions", &body.question_id).await {
+    let db = state.db.clone();
+    let question: Question = match state.find_question(&body.question_id).await {
         Ok(Some(q)) => q,
         Ok(None) => {
             return response_handler(
@@ -225,8 +226,9 @@ pub async fn record_answer(
 pub async fn history(
     claims: Claims,
     Query(query): Query<HistoryQuery>,
-    State(db): State<Arc<crate::common::database::Database>>,
+    State(state): State<AppState>,
 ) -> impl IntoResponse {
+    let db = state.db.clone();
     let limit = query.limit.unwrap_or(50);
 
     match db
@@ -267,7 +269,7 @@ pub async fn history(
                     continue;
                 }
                 // 問題がまだ存在するか確認
-                match db.read::<Question>("questions", &a.question_id).await {
+                match state.find_question(&a.question_id).await {
                     Ok(Some(_)) => {
                         let level_name = format!("N{}", a.level_id);
                         let level_slug = format!("n{}", a.level_id);

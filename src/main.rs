@@ -35,7 +35,15 @@ async fn main() {
     })];
 
     let db = Arc::new(common::database::Database::new().await);
-    let state = common::state::AppState::new(db);
+    let questions = match common::question_store::QuestionStore::embedded() {
+        Ok(store) => Arc::new(store),
+        Err(e) => {
+            error!("問題スナップショットの読み込みに失敗: {}", e);
+            std::process::exit(1);
+        }
+    };
+    info!("問題スナップショット: {}問", questions.len());
+    let state = common::state::AppState::new(db, questions);
 
     // レート制限設定: 認証エンドポイント用 (5回/秒バースト, 2秒に1回持続)
     let auth_governor_conf = Arc::new(

@@ -1,16 +1,16 @@
-use std::{env, sync::Arc};
+use std::collections::HashMap;
 
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
 };
-use firestore::path;
 use log::info;
+use rand::seq::SliceRandom;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{api::utils::response_handler, models::question::Question};
+use crate::{api::utils::response_handler, common::state::AppState, models::question::Question};
 
 #[derive(Deserialize)]
 pub struct PathParams {
@@ -35,7 +35,7 @@ pub struct QueryParams {
 ///
 /// ## HTTP情報
 /// - **メソッド**: GET
-/// - **パス**: /api/levels/{level_id: u32}/categories/{category_id: u32}/questions
+/// - **パス**: /api/level/{level_id: u32}/categories/{category_id: u32}/questions
 /// - **認証**: 不要
 ///
 /// ## パラメータ
@@ -63,7 +63,7 @@ pub struct QueryParams {
 /// - **内容**: リソースが存在しない場合のエラーメッセージ
 ///
 /// ## 例
-/// GET /api/levels/1/categories/1/questions
+/// GET /api/level/1/categories/2/questions?limit=10
 ///
 /// ## 関連エンドポイント
 /// - `get_answer`: 回答取得エンドポイント
@@ -71,56 +71,30 @@ pub struct QueryParams {
 pub async fn get(
     Path(path_params): Path<PathParams>,
     Query(query_params): Query<QueryParams>,
-    State(db): State<Arc<crate::common::database::Database>>,
+    State(state): State<AppState>,
 ) -> impl IntoResponse {
-    // level_idを受けて、そのレベルに紐づくカテゴリー群を取得する
-    info!(
-        "level_id: {}, category_id: {}, limit: {}",
-        path_params.level_id,
-        path_params.category_id,
-        query_params.limit.unwrap_or_default()
-    );
-
-    // 全問題を取得し、limitが指定されていればシャッフルして指定数だけ返す（案2を採用）
-    let mut questions = read_db(&path_params, db.clone()).await;
+    let questions = state
+        .questions
+        .in_category(path_params.level_id, path_params.category_id);
     if questions.is_empty() {
         return response_handler(
             StatusCode::NOT_FOUND,
             "Not Found".to_string(),
             None,
-            Some(
-                format!(
-                    "database has not questions, level_id: {}, category_id: {}",
-                    path_params.level_id, path_params.category_id
-                )
-                .to_string(),
-            ),
+            Some(format!(
+                "no questions, level_id: {}, category_id: {}",
+                path_params.level_id, path_params.category_id
+            )),
         );
     }
 
+    let questions = random_sample(questions, query_params.limit);
     info!(
-        "level_id: {}, category_id: {} -> db has length: {}",
+        "level_id: {}, category_id: {} -> result count: {}",
         path_params.level_id,
         path_params.category_id,
         questions.len()
     );
-
-    // limitがあれば、指定数だけ取得
-    let questions = match query_params.limit {
-        Some(limit) => {
-            if questions.len() < limit as usize {
-                questions
-            } else {
-                use rand::seq::SliceRandom;
-                let mut rng = rand::rng();
-                questions.shuffle(&mut rng);
-                questions.into_iter().take(limit as usize).collect()
-            }
-        }
-        None => questions,
-    };
-
-    info!("result count: {}", questions.len());
 
     response_handler(
         StatusCode::OK,
@@ -134,36 +108,19 @@ pub async fn get(
 pub async fn get_by_level(
     Path(path_params): Path<LevelPathParams>,
     Query(query_params): Query<QueryParams>,
-    State(db): State<Arc<crate::common::database::Database>>,
+    State(state): State<AppState>,
 ) -> impl IntoResponse {
-    info!(
-        "level_id: {}, limit: {}",
-        path_params.level_id,
-        query_params.limit.unwrap_or_default()
-    );
-
-    let mut questions = read_level_db(&path_params, db.clone()).await;
+    let questions = state.questions.in_level(path_params.level_id);
     if questions.is_empty() {
         return response_handler(
             StatusCode::NOT_FOUND,
             "Not Found".to_string(),
             None,
-            Some(format!(
-                "database has not questions, level_id: {}",
-                path_params.level_id
-            )),
+            Some(format!("no questions, level_id: {}", path_params.level_id)),
         );
     }
 
-    use rand::seq::SliceRandom;
-    let mut rng = rand::rng();
-    questions.shuffle(&mut rng);
-
-    let questions = match query_params.limit {
-        Some(limit) => questions.into_iter().take(limit as usize).collect(),
-        None => questions,
-    };
-
+    let questions = balanced_sample(questions, query_params.limit);
     info!(
         "level_id: {} -> random result count: {}",
         path_params.level_id,
@@ -179,11 +136,8 @@ pub async fn get_by_level(
 }
 
 /// GET /api/questions/{id}
-pub async fn get_by_id(
-    Path(id): Path<String>,
-    State(db): State<Arc<crate::common::database::Database>>,
-) -> impl IntoResponse {
-    match db.read::<Question>("questions", &id).await {
+pub async fn get_by_id(Path(id): Path<String>, State(state): State<AppState>) -> impl IntoResponse {
+    match state.find_question(&id).await {
         Ok(Some(q)) => response_handler(StatusCode::OK, "ok".to_string(), Some(json!(q)), None),
         Ok(None) => response_handler(
             StatusCode::NOT_FOUND,
@@ -200,101 +154,129 @@ pub async fn get_by_id(
     }
 }
 
-fn is_active_question(question: &Question, active_dataset: Option<&str>) -> bool {
-    let quality_ok = !matches!(
-        question.quality_status.as_deref(),
-        Some("quarantine" | "needs_human_review")
-    );
-    let dataset_ok = match active_dataset {
-        Some("legacy") => question.dataset.as_deref().unwrap_or("legacy") == "legacy",
-        Some(dataset) => question.dataset.as_deref() == Some(dataset),
-        None => question.dataset.as_deref().unwrap_or("legacy") == "legacy",
-    };
-    quality_ok && dataset_ok
-}
-
-async fn read_db(
-    path_params: &PathParams,
-    db: Arc<crate::common::database::Database>,
-) -> Vec<Question> {
-    let cat_id_str = path_params.category_id.to_string();
-    let active_dataset = env::var("QUESTION_DATASET")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    // 複合インデックス (level_id + category_id) を使用してFirestore側でフィルタ
-    match db
-        .client
-        .fluent()
-        .select()
-        .from("questions")
-        .filter(|x| {
-            x.for_all([
-                x.field(path!(Question::level_id)).eq(path_params.level_id),
-                x.field(path!(Question::category_id)).eq(&cat_id_str),
-            ])
-        })
-        .obj::<Question>()
-        .query()
-        .await
-    {
-        Ok(data) => {
-            let active: Vec<Question> = data
-                .into_iter()
-                .filter(|q| is_active_question(q, active_dataset.as_deref()))
-                .collect();
-            info!(
-                "Firestore returned {} active questions for N{}/cat={} dataset={}",
-                active.len(),
-                path_params.level_id,
-                cat_id_str,
-                active_dataset.as_deref().unwrap_or("legacy")
-            );
-            active
-        }
-        Err(e) => {
-            log::error!("Question query error: {:?}", e);
-            vec![]
-        }
+/// Shuffle, then keep `limit` questions when a limit is given.
+fn random_sample(mut questions: Vec<&Question>, limit: Option<u32>) -> Vec<&Question> {
+    questions.shuffle(&mut rand::rng());
+    if let Some(limit) = limit {
+        questions.truncate(limit as usize);
     }
+    questions
 }
 
-async fn read_level_db(
-    path_params: &LevelPathParams,
-    db: Arc<crate::common::database::Database>,
-) -> Vec<Question> {
-    let active_dataset = env::var("QUESTION_DATASET")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+/// Random questions spread across categories: one from each category in random
+/// order, round after round. A level-wide quiz then covers many categories even
+/// when a few categories hold most of the level's questions.
+fn balanced_sample(questions: Vec<&Question>, limit: Option<u32>) -> Vec<&Question> {
+    let mut rng = rand::rng();
+    let total = questions.len();
+    let limit = limit.map_or(total, |limit| (limit as usize).min(total));
 
-    match db
-        .client
-        .fluent()
-        .select()
-        .from("questions")
-        .filter(|q| q.field(path!(Question::level_id)).eq(path_params.level_id))
-        .obj::<Question>()
-        .query()
-        .await
-    {
-        Ok(data) => {
-            let active: Vec<Question> = data
-                .into_iter()
-                .filter(|q| is_active_question(q, active_dataset.as_deref()))
-                .collect();
-            info!(
-                "Firestore returned {} active questions for N{} dataset={}",
-                active.len(),
-                path_params.level_id,
-                active_dataset.as_deref().unwrap_or("legacy")
-            );
-            active
+    let mut by_category: HashMap<Option<&str>, Vec<&Question>> = HashMap::new();
+    for question in questions {
+        by_category
+            .entry(question.category_id.as_deref())
+            .or_default()
+            .push(question);
+    }
+    let mut groups: Vec<Vec<&Question>> = by_category.into_values().collect();
+    for group in groups.iter_mut() {
+        group.shuffle(&mut rng);
+    }
+    groups.shuffle(&mut rng);
+
+    let mut picked = Vec::with_capacity(limit);
+    let mut round = 0;
+    while picked.len() < limit {
+        for group in &groups {
+            if picked.len() == limit {
+                break;
+            }
+            if let Some(question) = group.get(round) {
+                picked.push(*question);
+            }
         }
-        Err(e) => {
-            log::error!("Level question query error: {:?}", e);
-            vec![]
+        round += 1;
+    }
+    picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn questions(count: usize) -> Vec<Question> {
+        (0..count)
+            .map(|i| Question {
+                id: format!("q{i}"),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn in_category(category_id: &str, count: usize) -> Vec<Question> {
+        (0..count)
+            .map(|i| Question {
+                id: format!("c{category_id}-{i}"),
+                category_id: Some(category_id.to_string()),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn balanced_sample_is_not_crowded_out_by_a_large_category() {
+        let mut all = in_category("11", 200);
+        for category in 2..=9 {
+            all.extend(in_category(&category.to_string(), 2));
         }
+
+        let sample = balanced_sample(all.iter().collect(), Some(10));
+
+        let categories: HashSet<&str> = sample
+            .iter()
+            .filter_map(|q| q.category_id.as_deref())
+            .collect();
+        let ids: HashSet<&str> = sample.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(sample.len(), 10);
+        assert_eq!(ids.len(), 10);
+        assert_eq!(categories.len(), 9);
+        // One per category in the first round, then one more from any category.
+        let from_large = sample
+            .iter()
+            .filter(|q| q.category_id.as_deref() == Some("11"))
+            .count();
+        assert!((1..=2).contains(&from_large), "from_large = {from_large}");
+    }
+
+    #[test]
+    fn balanced_sample_returns_everything_without_a_limit_or_when_short() {
+        let mut all = in_category("2", 3);
+        all.extend(in_category("3", 1));
+
+        assert_eq!(balanced_sample(all.iter().collect(), None).len(), 4);
+        assert_eq!(balanced_sample(all.iter().collect(), Some(10)).len(), 4);
+        assert!(balanced_sample(Vec::new(), Some(10)).is_empty());
+    }
+
+    #[test]
+    fn random_sample_respects_the_limit_and_never_repeats() {
+        let all = questions(30);
+
+        let sample = random_sample(all.iter().collect(), Some(10));
+
+        let mut ids: Vec<&str> = sample.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids.len(), 10);
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 10);
+    }
+
+    #[test]
+    fn random_sample_returns_everything_without_a_limit_or_when_short() {
+        let all = questions(4);
+
+        assert_eq!(random_sample(all.iter().collect(), None).len(), 4);
+        assert_eq!(random_sample(all.iter().collect(), Some(10)).len(), 4);
     }
 }
