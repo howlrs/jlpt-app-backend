@@ -20,7 +20,7 @@
 | `STRIPE_API_KEY` | No | Stripe の制限付きキー（`rk_live_...` / サンドボックスは `rk_test_...`）。権限は Checkout Sessions: 書き込み、Prices: 読み取り のみ。シークレットキー（`sk_`）は使わない | - |
 | `STRIPE_WEBHOOK_SECRET` | No | Webhook エンドポイントの署名シークレット（`whsec_...`） | - |
 | `STRIPE_PRICE_ID` | No | 広告非表示の買い切り価格（`price_...`、type=one_time） | - |
-| `QUESTION_DATASET` | No | 配信する問題データセット。`new_level_20260529` などを指定するとその dataset のみ配信。未設定または `legacy` で現行問題に戻す | `legacy` |
+| `QUESTION_DATASET` | No | **使われていない**（2026-12-02 以降、出題は `data/questions.json.gz` のスナップショットから配信し、この変数は参照しない）。以前は配信する dataset を選んでいた | - |
 
 > **購入機能:** `STRIPE_*` の3つがそろうまで、広告非表示の購入は受け付けない（`/api/billing/offer` が `available: false`）。
 > Webhook のエンドポイントは `https://<backend の URL>/api/billing/webhook`、イベントは
