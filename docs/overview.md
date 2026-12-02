@@ -6,7 +6,8 @@
 |------|------|
 | 言語 | Rust (Edition 2024) |
 | フレームワーク | Axum 0.8.1 |
-| データベース | Google Firestore |
+| データベース | Google Firestore（ユーザー・解答履歴・評価・報告） |
+| 出題データ | バイナリに組み込んだスナップショット `data/questions.json.gz`（メモリから配信） |
 | デプロイ先 | Google Cloud Run |
 | 本番URL | https://jlpt.howlrs.net/ |
 

@@ -308,6 +308,7 @@ dependencies = [
  "dotenv",
  "env_logger",
  "firestore",
+ "flate2",
  "futures-util",
  "google-generative-ai-rs",
  "jsonwebtoken",
