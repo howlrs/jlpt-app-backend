@@ -56,6 +56,10 @@ pub struct Claims {
     pub email: String,
     pub exp: i64,
     pub role: Option<String>,
+    /// 広告非表示を購入済みか (発行した時点の値)。購入直後は /api/billing/confirm が
+    /// この値を true にしたトークンを発行し直す。この項目より前に発行したトークンでは false。
+    #[serde(default)]
+    pub ad_free: bool,
 }
 
 impl Claims {
@@ -66,6 +70,24 @@ impl Claims {
             email,
             exp: after24h,
             role,
+            ad_free: false,
+        }
+    }
+
+    pub fn with_ad_free(mut self, ad_free: bool) -> Self {
+        self.ad_free = ad_free;
+        self
+    }
+
+    /// 購入状況だけを変えたクレーム。利用者・権限・有効期限はそのまま
+    /// (購入の確認を繰り返してもサインインが延びないようにする)。
+    pub fn renewed(&self, ad_free: bool) -> Self {
+        Self {
+            user_id: self.user_id.clone(),
+            email: self.email.clone(),
+            exp: self.exp,
+            role: self.role.clone(),
+            ad_free,
         }
     }
 
@@ -200,5 +222,53 @@ mod tests {
         let hashed_password = hash_password(password).unwrap();
         println!("Hashed password, {} -> {}", password, hashed_password);
         assert!(verify_password(&hashed_password, password).unwrap());
+    }
+
+    /// JWT_SECRET は最初に読まれた値で固定されるので、どのテストからも同じ値を入れる。
+    fn use_test_secret() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            if std::env::var("JWT_SECRET").is_err() {
+                // SAFETY: 他のスレッドが環境変数を読み書きする前に、Once の中で一度だけ設定する
+                unsafe { std::env::set_var("JWT_SECRET", "test-only-secret") };
+            }
+        });
+    }
+
+    #[test]
+    fn tokens_issued_before_ad_free_existed_still_validate() {
+        use_test_secret();
+        // ad_free を持たない旧形式のクレームで署名したトークン
+        #[derive(Serialize)]
+        struct OldClaims {
+            user_id: String,
+            email: String,
+            exp: i64,
+            role: Option<String>,
+        }
+        let old = OldClaims {
+            user_id: "user-1".to_string(),
+            email: "a@example.com".to_string(),
+            exp: chrono::Utc::now().timestamp() + 60,
+            role: None,
+        };
+        let token = encode(&Header::default(), &old, &EncodingKey::from_secret(JWT_SECRET.as_bytes())).unwrap();
+        let claims = validate_jwt(&token).unwrap();
+        assert_eq!(claims.user_id, "user-1");
+        assert!(!claims.ad_free);
+    }
+
+    #[test]
+    fn renewed_claims_keep_the_user_and_carry_ad_free() {
+        use_test_secret();
+        let mut claims = Claims::new("user-1".to_string(), "a@example.com".to_string(), Some("admin".to_string()));
+        claims.exp -= 3600; // 発行から1時間たったトークン
+        let renewed = claims.renewed(true);
+        assert_eq!(renewed.exp, claims.exp, "購入の反映でサインインの期限を延ばさない");
+        assert_eq!(renewed.user_id, "user-1");
+        assert_eq!(renewed.role.as_deref(), Some("admin"));
+        assert!(renewed.ad_free);
+        let decoded = validate_jwt(&renewed.to_token().unwrap()).unwrap();
+        assert!(decoded.ad_free);
     }
 }

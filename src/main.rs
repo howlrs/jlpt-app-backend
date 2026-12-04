@@ -43,7 +43,8 @@ async fn main() {
         }
     };
     info!("問題スナップショット: {}問", questions.len());
-    let state = common::state::AppState::new(db, questions);
+    let stripe = common::stripe::Stripe::from_env().map(Arc::new);
+    let state = common::state::AppState::new(db, questions, stripe);
 
     // レート制限設定: 認証エンドポイント用 (5回/秒バースト, 2秒に1回持続)
     let auth_governor_conf = Arc::new(
@@ -65,6 +66,16 @@ async fn main() {
             .expect("Failed to build evaluate rate limiter config"),
     );
 
+    // レート制限設定: 購入まわり (Stripe API を呼ぶので認証と同じ強さで絞る)
+    let billing_governor_conf = Arc::new(
+        GovernorConfigBuilder::default()
+            .key_extractor(SmartIpKeyExtractor)
+            .per_second(2)
+            .burst_size(5)
+            .finish()
+            .expect("Failed to build billing rate limiter config"),
+    );
+
     // 認証エンドポイント（レート制限付き）
     let auth_routes = Router::new()
         .route("/api/signup", post(api::user::signup))
@@ -75,6 +86,13 @@ async fn main() {
     let evaluate_routes = Router::new()
         .route("/api/evaluate/{vote}", get(api::evaluate::vote))
         .layer(GovernorLayer::new(evaluate_governor_conf));
+
+    // 購入エンドポイント（Cookie認証 + レート制限付き）
+    let billing_routes = Router::new()
+        .route("/api/billing/checkout", post(api::billing::checkout))
+        .route("/api/billing/confirm", post(api::billing::confirm))
+        .route("/api/billing/status", get(api::billing::status))
+        .layer(GovernorLayer::new(billing_governor_conf));
 
     let endpoint = Router::new()
         .route("/api/public/health", get(api::initial::public_health))
@@ -117,7 +135,11 @@ async fn main() {
         )
         .route("/api/admin/reports", get(api::report::list_reports))
         .route("/api/admin/duplicates", get(api::admin::duplicates))
+        .route("/api/billing/offer", get(api::billing::offer))
+        // Stripe からの呼び出し。署名で検証するので認証・レート制限はかけない
+        .route("/api/billing/webhook", post(api::billing::webhook))
         .merge(auth_routes)
+        .merge(billing_routes)
         .merge(evaluate_routes)
         // セキュリティヘッダー
         .layer(SetResponseHeaderLayer::overriding(

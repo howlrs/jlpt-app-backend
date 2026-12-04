@@ -2,17 +2,27 @@ use std::sync::Arc;
 
 use axum::extract::FromRef;
 
-use crate::common::{database::Database, question_store::QuestionStore};
+use crate::common::{database::Database, question_store::QuestionStore, stripe::Stripe};
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Database>,
     pub questions: Arc<QuestionStore>,
+    /// Stripe の設定がそろっていないときは None (購入を受け付けない)
+    pub stripe: Option<Arc<Stripe>>,
 }
 
 impl AppState {
-    pub fn new(db: Arc<Database>, questions: Arc<QuestionStore>) -> Self {
-        Self { db, questions }
+    pub fn new(
+        db: Arc<Database>,
+        questions: Arc<QuestionStore>,
+        stripe: Option<Arc<Stripe>>,
+    ) -> Self {
+        Self {
+            db,
+            questions,
+            stripe,
+        }
     }
 
     /// The question with this id: from the served set, or, for ids that are no
