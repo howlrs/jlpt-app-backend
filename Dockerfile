@@ -1,5 +1,5 @@
 # ビルドステージ
-FROM rust:1.85.0-slim
+FROM rust:1.100.1-slim
 
 # 作業ディレクトリを作成
 WORKDIR /app

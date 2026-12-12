@@ -24,6 +24,12 @@ async fn main() {
     };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    // 依存クレートが ring と aws-lc-rs の両方を有効にすると、rustls は既定の暗号実装を選べず
+    // 最初の TLS 接続で panic する。接続する前に明示しておく。
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("rustls の暗号実装は起動時に一度だけ設定する");
+
     let frontend_url = std::env::var("FRONTEND_URL").unwrap_or_else(|_| {
         error!("FRONTEND_URL未設定。デフォルト: https://jlpt.howlrs.net");
         "https://jlpt.howlrs.net".to_string()

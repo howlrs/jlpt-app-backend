@@ -1,9 +1,6 @@
 use std::{fmt::Display, sync::LazyLock};
 
-use argon2::{
-    Argon2, PasswordHasher, PasswordVerifier,
-    password_hash::{SaltString, rand_core::OsRng},
-};
+use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash::phc};
 use axum::{
     Json, RequestPartsExt,
     extract::FromRequestParts,
@@ -104,12 +101,8 @@ pub async fn extract_bearer_token(
 }
 
 // JWTトークン検証関数
-fn validate_jwt(token: &str) -> Result<Claims, jsonwebtoken::errors::Error> {
-    let token_data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(JWT_SECRET.as_bytes()),
-        &Validation::default(),
-    )?;
+pub fn validate_jwt(token: &str) -> Result<Claims, jsonwebtoken::errors::Error> {
+    let token_data = decode::<Claims>(token, &KEYS.decoding, &Validation::default())?;
 
     Ok(token_data.claims)
 }
@@ -162,25 +155,25 @@ pub struct Keys {
 impl Keys {
     pub fn new(secret: &[u8]) -> Self {
         Self {
-            encoding: EncodingKey::from_secret(secret),
-            decoding: DecodingKey::from_secret(secret),
+            encoding: EncodingKey::from_secret(secret).expect("JWT_SECRET must not be empty"),
+            decoding: DecodingKey::from_secret(secret).expect("JWT_SECRET must not be empty"),
         }
     }
 }
 
 /// パスワード文字列のHash化
 pub fn hash_password(password: &str) -> Result<String, String> {
-    let salt = SaltString::generate(&mut OsRng);
+    // ソルトは hash_password が呼び出しごとに乱数で生成する
     let argon = Argon2::default();
     argon
-        .hash_password(password.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
+        .hash_password(password.as_bytes())
+        .map(|hash: phc::PasswordHash| hash.to_string())
         .map_err(|e| format!("パスワードハッシュ化失敗: {}", e))
 }
 
 /// パスワード文字列の検証
 pub fn verify_password(hashed_password: &str, password: &str) -> Result<bool, String> {
-    let parsed_hash = argon2::PasswordHash::new(hashed_password)
+    let parsed_hash = phc::PasswordHash::new(hashed_password)
         .map_err(|e| format!("ハッシュパース失敗: {}", e))?;
     let argon = Argon2::default();
     Ok(argon
@@ -200,5 +193,29 @@ mod tests {
         let hashed_password = hash_password(password).unwrap();
         println!("Hashed password, {} -> {}", password, hashed_password);
         assert!(verify_password(&hashed_password, password).unwrap());
+    }
+
+    /// 登録済みユーザーのハッシュ (argon2 0.5 で作成) が、クレート更新後も検証できること
+    #[test]
+    fn existing_password_hash_still_verifies() {
+        let stored = "$argon2id$v=19$m=19456,t=2,p=1$1KYxnbwwayd4mQDaT+sa7Q$1OinIe5eXnvzJ4CAMfxojI8Sbqvqm6399dIzi6vCXDA";
+        assert!(verify_password(stored, "password").unwrap());
+        assert!(!verify_password(stored, "Password").unwrap());
+    }
+
+    /// 発行済みのトークン (jsonwebtoken 9 で作成) が、クレート更新後も有効なこと
+    #[test]
+    fn existing_token_still_decodes() {
+        let issued = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoidS0xIiwiZW1haWwiOiJ1c2VyQGV4YW1wbGUuY29tIiwiZXhwIjo0MTAyNDQ0ODAwLCJyb2xlIjoiYWRtaW4ifQ.OjpqKkLAJUMYJ95Vt7CRSSzo7Q30mzaIV9rUrWH1V44";
+        let decode_with = |secret: &[u8]| {
+            decode::<Claims>(issued, &Keys::new(secret).decoding, &Validation::default())
+        };
+
+        let claims = decode_with(b"compat-test-secret").unwrap().claims;
+        assert_eq!(claims.user_id, "u-1");
+        assert_eq!(claims.email, "user@example.com");
+        assert_eq!(claims.role.as_deref(), Some("admin"));
+
+        assert!(decode_with(b"another-secret").is_err());
     }
 }

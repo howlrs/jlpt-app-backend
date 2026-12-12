@@ -36,18 +36,11 @@ fn is_authorized(headers: &HeaderMap) -> bool {
     }
 
     // 2. JWT Bearer トークンによる認証（AdminClaims相当）
-    // claim.rs の JWT_SECRET を再利用（unwrap_or_default による空シークレットの脆弱性を修正）
     if let Some(auth_header) = headers.get("authorization") {
         if let Ok(val) = auth_header.to_str() {
             if let Some(token) = val.strip_prefix("Bearer ") {
-                if let Ok(token_data) = jsonwebtoken::decode::<crate::models::claim::Claims>(
-                    token,
-                    &jsonwebtoken::DecodingKey::from_secret(
-                        crate::models::claim::JWT_SECRET.as_bytes(),
-                    ),
-                    &jsonwebtoken::Validation::default(),
-                ) {
-                    if token_data.claims.role.as_deref() == Some("admin") {
+                if let Ok(claims) = crate::models::claim::validate_jwt(token) {
+                    if claims.role.as_deref() == Some("admin") {
                         return true;
                     }
                 }
