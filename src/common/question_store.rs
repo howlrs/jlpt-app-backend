@@ -68,6 +68,10 @@ impl QuestionStore {
         self.questions.len()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &Question> {
+        self.questions.iter()
+    }
+
     pub fn by_id(&self, id: &str) -> Option<&Question> {
         self.by_id.get(id).map(|idx| &self.questions[*idx])
     }
