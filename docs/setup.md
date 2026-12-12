@@ -2,7 +2,7 @@
 
 ## 前提条件
 
-- Rust (Edition 2024 対応版)
+- Rust 1.91 以上（Edition 2024。`firestore` クレートの要件。本番イメージは 1.100.1）
 - Google Cloud プロジェクト（Firestore有効化済み）
 - Docker（デプロイ時）
 
@@ -40,7 +40,7 @@ gcloud run deploy backend --source .
 ```
 
 Dockerfileによるマルチステージビルドが実行される：
-1. `rust:1.85.0-slim` ベースイメージでリリースビルド
+1. `rust:1.100.1-slim` ベースイメージでリリースビルド
 2. コンパイル済みバイナリを実行
 
 ## ディレクトリ構成

@@ -153,7 +153,8 @@ pub async fn signin(
         .await
     {
         Ok(user) => user,
-        Err(_) => {
+        Err(e) => {
+            error!("ユーザー読み取りエラー: {}", e);
             let _ = verify_password(&DUMMY_HASH, &req.password);
             return (
                 jar,
