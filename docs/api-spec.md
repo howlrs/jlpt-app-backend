@@ -297,13 +297,14 @@ Cookieをクリアしてログアウト。
 投票サマリー。
 
 #### `GET /api/admin/questions/bad`
-低品質問題一覧。
+低品質問題一覧 (bad が good 以上の問題)。各行は `question`・`good_count`・`bad_count`・`bad_rate` と、
+いま出題しているかを表す `served`。問題が削除済みのときは `question` が `{ "id", "error" }` になる。
 
 #### `GET /api/admin/stats`
-レベル別統計。
+レベル別統計。問題数は出題中のスナップショットから数える。投票数には、出題をやめた問題への投票も含む。
 
 #### `GET /api/admin/coverage-stats`
-カバレッジ分析データ。
+カバレッジ分析データ。出題中のスナップショットから数える (データベースは読まない)。
 
 #### `GET /api/admin/questions/{id}`
 問題詳細。

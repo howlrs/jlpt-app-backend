@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::{
@@ -16,6 +16,7 @@ use crate::common::dedup::{dedup_key, KeySkipReason, SubLike};
 
 use crate::{
     api::utils::response_handler,
+    common::state::AppState,
     models::{
         claim::AdminClaims,
         evaluate::Vote,
@@ -92,10 +93,11 @@ pub async fn votes_summary(
 /// bad >= good の問題一覧を返す
 pub async fn bad_questions(
     _admin: AdminClaims,
-    State(db): State<Arc<crate::common::database::Database>>,
+    State(state): State<AppState>,
 ) -> impl IntoResponse {
     // 全投票を取得
-    let votes = match db
+    let votes = match state
+        .db
         .client
         .fluent()
         .list()
@@ -137,19 +139,26 @@ pub async fn bad_questions(
     // bad_count 降順でソート
     bad_entries.sort_by(|a, b| b.2.cmp(&a.2));
 
-    // 各問題の詳細を取得
+    // 問題の本文をまとめて取得
+    let ids: Vec<&str> = bad_entries.iter().map(|(id, _, _)| id.as_str()).collect();
+    let questions = match state.find_questions(&ids).await {
+        Ok(questions) => questions,
+        Err(e) => {
+            error!("Failed to fetch questions: {}", e);
+            return response_handler(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "error".to_string(),
+                None,
+                Some(e),
+            );
+        }
+    };
+
     let mut results = Vec::new();
     for (parent_id, good, bad) in &bad_entries {
-        let question = match db
-            .read::<Question>("questions", parent_id)
-            .await
-        {
-            Ok(Some(q)) => json!(q),
-            Ok(None) => json!({ "id": parent_id, "error": "question not found" }),
-            Err(e) => {
-                error!("Failed to fetch question {}: {}", parent_id, e);
-                json!({ "id": parent_id, "error": e })
-            }
+        let question = match questions.get(parent_id) {
+            Some(q) => json!(q),
+            None => json!({ "id": parent_id, "error": "question not found" }),
         };
 
         let total = good + bad;
@@ -161,6 +170,7 @@ pub async fn bad_questions(
 
         results.push(json!({
             "question": question,
+            "served": state.questions.by_id(parent_id).is_some(),
             "good_count": good,
             "bad_count": bad,
             "bad_rate": bad_rate,
@@ -301,35 +311,14 @@ pub async fn delete_question(
 }
 
 /// GET /api/admin/stats
-/// レベル・カテゴリごとの統計情報を返す
+/// 出題中の問題のレベル・カテゴリごとの統計と、レベルごとの投票数を返す
 pub async fn stats(
     _admin: AdminClaims,
-    State(db): State<Arc<crate::common::database::Database>>,
+    State(state): State<AppState>,
 ) -> impl IntoResponse {
-    // 全問題を取得
-    let questions: Vec<Question> = match db
-        .client
-        .fluent()
-        .list()
-        .from("questions")
-        .obj::<Question>()
-        .stream_all()
-        .await
-    {
-        Ok(stream) => stream.collect::<Vec<Question>>().await,
-        Err(e) => {
-            error!("Failed to fetch questions: {}", e);
-            return response_handler(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "error".to_string(),
-                None,
-                Some(e.to_string()),
-            );
-        }
-    };
-
     // 全投票を取得
-    let votes: Vec<Vote> = match db
+    let votes: Vec<Vote> = match state
+        .db
         .client
         .fluent()
         .list()
@@ -350,17 +339,31 @@ pub async fn stats(
         }
     };
 
-    // question_id -> level_id のマッピングを作成
-    let mut question_level: HashMap<String, u32> = HashMap::new();
-    for q in &questions {
-        question_level.insert(q.id.clone(), q.level_id);
-    }
+    // 投票された問題のレベル (いまは出題していない問題への投票も数える)
+    let voted: Vec<&str> = votes
+        .iter()
+        .map(|v| v.parent_id.as_str())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let voted_questions = match state.find_questions(&voted).await {
+        Ok(questions) => questions,
+        Err(e) => {
+            error!("Failed to fetch voted questions: {}", e);
+            return response_handler(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "error".to_string(),
+                None,
+                Some(e),
+            );
+        }
+    };
 
     // レベルごとの投票集計
     let mut level_votes: HashMap<u32, (i64, i64)> = HashMap::new();
     for v in &votes {
-        if let Some(&lid) = question_level.get(&v.parent_id) {
-            let entry = level_votes.entry(lid).or_insert((0, 0));
+        if let Some(q) = voted_questions.get(&v.parent_id) {
+            let entry = level_votes.entry(q.level_id).or_insert((0, 0));
             if v.vote == "good" {
                 entry.0 += 1;
             } else if v.vote == "bad" {
@@ -372,7 +375,7 @@ pub async fn stats(
     // レベル・カテゴリごとに集計
     // key: level_id -> (level_name, HashMap<category_name, (questions, sub_questions)>)
     let mut level_map: HashMap<u32, (String, HashMap<String, (usize, usize)>)> = HashMap::new();
-    for q in &questions {
+    for q in state.questions.iter() {
         let entry = level_map
             .entry(q.level_id)
             .or_insert_with(|| (q.level_name.clone(), HashMap::new()));
@@ -428,38 +431,16 @@ pub async fn stats(
 }
 
 /// GET /api/admin/coverage-stats
-/// カテゴリ別カバレッジ統計を返す
+/// 出題中の問題のカテゴリ別カバレッジ統計を返す
 pub async fn coverage_stats(
     _admin: AdminClaims,
-    State(db): State<Arc<crate::common::database::Database>>,
+    State(state): State<AppState>,
 ) -> impl IntoResponse {
-    // 全問題を取得
-    let questions: Vec<Question> = match db
-        .client
-        .fluent()
-        .list()
-        .from("questions")
-        .obj::<Question>()
-        .stream_all()
-        .await
-    {
-        Ok(stream) => stream.collect::<Vec<Question>>().await,
-        Err(e) => {
-            error!("Failed to fetch questions: {}", e);
-            return response_handler(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "error".to_string(),
-                None,
-                Some(e.to_string()),
-            );
-        }
-    };
-
     // レベル・カテゴリごとに集計
     // key: (level_id) -> (level_name, HashMap<(category_id, category_name), (question_count, sub_question_count)>)
     let mut level_map: HashMap<u32, (String, HashMap<(String, String), (usize, usize)>)> =
         HashMap::new();
-    for q in &questions {
+    for q in state.questions.iter() {
         let entry = level_map
             .entry(q.level_id)
             .or_insert_with(|| (q.level_name.clone(), HashMap::new()));

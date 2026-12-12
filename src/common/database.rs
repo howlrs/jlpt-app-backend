@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+
 use firestore::FirestoreDb;
+use log::error;
 use serde::Serialize;
 use tokio_stream::StreamExt;
 
@@ -59,6 +62,43 @@ impl Database {
             Ok(data) => Ok(data),
             Err(e) => Err(format!("Failed to read document: {}", e)),
         }
+    }
+
+    /// The documents with these ids, fetched in one request. Ids without a document are
+    /// left out, and so are strings that cannot be an id: one of them would fail the
+    /// whole request.
+    pub async fn read_many<T>(
+        &self,
+        collection: &str,
+        ids: impl IntoIterator<Item = &str>,
+    ) -> Result<HashMap<String, T>, String>
+    where
+        T: serde::de::DeserializeOwned + Send + Sync,
+    {
+        let ids: Vec<&str> = ids.into_iter().filter(|id| is_document_id(id)).collect();
+        let mut found = HashMap::new();
+        if ids.is_empty() {
+            return Ok(found);
+        }
+        let mut documents = self
+            .client
+            .fluent()
+            .select()
+            .by_id_in(collection)
+            .obj::<T>()
+            .batch_with_errors(ids)
+            .await
+            .map_err(|e| format!("Failed to read documents: {}", e))?;
+        while let Some(document) = documents.next().await {
+            match document {
+                Ok((id, Some(data))) => {
+                    found.insert(id, data);
+                }
+                Ok((_, None)) => {}
+                Err(e) => error!("Failed to read a document of {}: {}", collection, e),
+            }
+        }
+        Ok(found)
     }
 
     pub async fn read_all<T>(
@@ -125,6 +165,29 @@ impl Database {
         {
             Ok(_) => Ok(()),
             Err(e) => Err(format!("Failed to delete document: {}", e)),
+        }
+    }
+}
+
+/// https://firebase.google.com/docs/firestore/quotas#collections_documents_and_fields
+fn is_document_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains('/')
+        && id != "."
+        && id != ".."
+        && !(id.starts_with("__") && id.ends_with("__"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_document_id;
+
+    #[test]
+    fn strings_that_cannot_be_a_document_id_are_recognised() {
+        assert!(is_document_id("new_level_20260529_balanced10x__n3__cat_02___q124"));
+        assert!(is_document_id("d3e37e4f-2637-44c9-8802-624b9cb927ab"));
+        for id in ["", "a/b", "/", ".", "..", "__x__"] {
+            assert!(!is_document_id(id), "{id:?}");
         }
     }
 }
