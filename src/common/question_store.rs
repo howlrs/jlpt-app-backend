@@ -152,6 +152,7 @@ mod tests {
             generated_by: None,
             dataset: None,
             quality_status: None,
+            audio: None,
         }
     }
 
@@ -256,6 +257,25 @@ mod tests {
                     question.id
                 );
             }
+            // Audio is made only for what the test has learners hear.
+            if let Some(audio) = &question.audio {
+                assert!(audio.starts_with("https://"), "{}", question.id);
+                assert!(audio.ends_with(".mp3"), "{}", question.id);
+                assert!(
+                    SPEECH_CATEGORIES.contains(&question.category_name.as_str()),
+                    "{} has audio but is {}",
+                    question.id,
+                    question.category_name
+                );
+            }
         }
     }
+
+    const SPEECH_CATEGORIES: [&str; 5] = [
+        "課題理解",
+        "ポイント理解",
+        "概要理解",
+        "発話表現",
+        "即時応答",
+    ];
 }

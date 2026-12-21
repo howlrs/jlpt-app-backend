@@ -29,6 +29,11 @@ pub struct Question {
     /// 品質監査で隔離・人手確認になった問題を出題対象から外すための状態
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_status: Option<String>,
+
+    /// 聴解・発話の音声 (MP3) の URL。jlpt-app-scripts の tools/tts_generate.py が一度だけ
+    /// 作り、スナップショットに載せる。音声のない問題では None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
 }
 
 impl Question {
@@ -44,6 +49,7 @@ impl Question {
             sentence: &self.sentence,
             prerequisites: self.prerequisites.as_deref(),
             sub_questions: &self.sub_questions,
+            audio: self.audio.as_deref(),
         }
     }
 }
@@ -59,6 +65,8 @@ pub struct PublicQuestion<'a> {
     pub sentence: &'a str,
     pub prerequisites: Option<&'a str>,
     pub sub_questions: &'a [SubQuestion],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<&'a str>,
 }
 
 // QuestionのDeserializeトレイトの実装を拡張
@@ -90,6 +98,8 @@ impl<'de> Deserialize<'de> for Question {
             dataset: Option<String>,
             #[serde(default)]
             quality_status: Option<String>,
+            #[serde(default)]
+            audio: Option<String>,
         }
 
         #[derive(Deserialize)]
@@ -119,6 +129,7 @@ impl<'de> Deserialize<'de> for Question {
             generated_by: helper.generated_by,
             dataset: helper.dataset,
             quality_status: helper.quality_status,
+            audio: helper.audio,
         })
     }
 }
@@ -143,6 +154,21 @@ pub struct SubQuestion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_reaches_the_public_view_only_when_the_row_has_it() {
+        let with_audio: Question = serde_json::from_str(
+            r#"{"id": "q1", "sub_questions": [], "audio": "https://example.com/q1.mp3"}"#,
+        )
+        .unwrap();
+        let without: Question =
+            serde_json::from_str(r#"{"id": "q2", "sub_questions": []}"#).unwrap();
+
+        let public = serde_json::to_value(with_audio.public()).unwrap();
+        assert_eq!(public["audio"], "https://example.com/q1.mp3");
+        let public = serde_json::to_value(without.public()).unwrap();
+        assert!(public.get("audio").is_none());
+    }
 
     #[test]
     fn public_view_omits_curation_metadata_and_keeps_the_rest() {
