@@ -185,7 +185,11 @@ mod tests {
         let store = store();
         let meta = store.meta();
 
-        let levels: Vec<(u32, &str)> = meta.levels.iter().map(|l| (l.id, l.name.as_str())).collect();
+        let levels: Vec<(u32, &str)> = meta
+            .levels
+            .iter()
+            .map(|l| (l.id, l.name.as_str()))
+            .collect();
         assert_eq!(levels, vec![(4, "N4"), (5, "N5")]);
 
         let mut categories: Vec<(u32, u32, &str, Option<u32>)> = meta
@@ -211,13 +215,40 @@ mod tests {
         assert!(store.len() > 0);
         let counted: u32 = store.meta().categories.iter().filter_map(|c| c.reten).sum();
         assert_eq!(counted as usize, store.len());
+        // Curation is the gate: only approved rows from one dataset may be published, so a
+        // snapshot built from the wrong set fails here instead of reaching learners.
+        let datasets: std::collections::HashSet<Option<&str>> = store
+            .questions
+            .iter()
+            .map(|q| q.dataset.as_deref())
+            .collect();
+        assert_eq!(datasets.len(), 1, "datasets: {datasets:?}");
+        assert!(
+            datasets.iter().all(|d| d.is_some()),
+            "rows without a dataset"
+        );
+        // Duplicate ids would silently overwrite each other in the by-id index.
+        let unique_ids: std::collections::HashSet<&str> =
+            store.questions.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), store.len());
         for question in &store.questions {
+            assert_eq!(
+                question.quality_status.as_deref(),
+                Some("approved"),
+                "{}",
+                question.id
+            );
             assert!(!question.id.is_empty());
             assert!(!question.sub_questions.is_empty(), "{}", question.id);
             let mut sub_ids: Vec<u32> = question.sub_questions.iter().map(|s| s.id).collect();
             sub_ids.sort_unstable();
             sub_ids.dedup();
-            assert_eq!(sub_ids.len(), question.sub_questions.len(), "{}", question.id);
+            assert_eq!(
+                sub_ids.len(),
+                question.sub_questions.len(),
+                "{}",
+                question.id
+            );
             for sub in &question.sub_questions {
                 assert!(
                     sub.select_answer.iter().any(|a| a.key == sub.answer),

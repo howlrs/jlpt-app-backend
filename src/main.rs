@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -9,6 +10,7 @@ use log::{error, info};
 use tower_governor::{
     GovernorLayer, governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor,
 };
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 
@@ -30,15 +32,24 @@ async fn main() {
         .install_default()
         .expect("rustls の暗号実装は起動時に一度だけ設定する");
 
-    let frontend_url = std::env::var("FRONTEND_URL").unwrap_or_else(|_| {
-        error!("FRONTEND_URL未設定。デフォルト: https://jlpt.howlrs.net");
-        "https://jlpt.howlrs.net".to_string()
-    });
+    // JWT_SECRET がないリビジョンは、最初のログインで panic する前に、ここで起動に失敗させる
+    if let Err(e) = models::claim::init_keys() {
+        error!("{}", e);
+        std::process::exit(1);
+    }
+    match std::env::var("SCHEDULER_SECRET") {
+        Ok(secret) if secret.len() < 16 => {
+            error!("SCHEDULER_SECRETが16文字未満のため、X-Scheduler-Secretによる認証は無効です");
+        }
+        _ => {}
+    }
 
-    let origin = vec![frontend_url.parse().unwrap_or_else(|e| {
-        error!("FRONTEND_URLのパース失敗: {} - デフォルト使用", e);
-        "https://jlpt.howlrs.net".parse().unwrap()
-    })];
+    // CORS の許可 origin と Cookie の Secure は、同じ解決済みの FRONTEND_URL から決める
+    let origin = vec![
+        common::config::frontend_url()
+            .parse()
+            .expect("frontend_url() は有効なヘッダ値を返す"),
+    ];
 
     let db = Arc::new(common::database::Database::new().await);
     let questions = match common::question_store::QuestionStore::embedded() {
@@ -70,6 +81,17 @@ async fn main() {
             .finish()
             .expect("Failed to build evaluate rate limiter config"),
     );
+
+    // 制限の状態は放っておくと IP ごとに増え続けるので、定期的に古いものを捨てる
+    for limiter in [
+        auth_governor_conf.limiter().clone(),
+        evaluate_governor_conf.limiter().clone(),
+    ] {
+        spawn_every_minute(move || {
+            limiter.retain_recent();
+            limiter.shrink_to_fit();
+        });
+    }
 
     // 認証エンドポイント（レート制限付き）
     let auth_routes = Router::new()
@@ -154,6 +176,8 @@ async fn main() {
                 ])
                 .allow_credentials(true),
         )
+        // gzip / br: Accept-Encoding があるときだけ圧縮する
+        .layer(CompressionLayer::new())
         .with_state(state);
 
     let port = std::env::var("PORT").unwrap_or("8080".to_string());
@@ -171,4 +195,15 @@ async fn main() {
         error!("サーバーエラー: {}", e);
         std::process::exit(1);
     }
+}
+
+/// Run `cleanup` every minute, for as long as the server runs.
+fn spawn_every_minute(cleanup: impl Fn() + Send + 'static) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            cleanup();
+        }
+    });
 }

@@ -24,6 +24,19 @@ pub static JWT_SECRET: LazyLock<String> =
 
 static KEYS: LazyLock<Keys> = LazyLock::new(|| Keys::new(JWT_SECRET.as_bytes()));
 
+/// Check JWT_SECRET and build the signing keys now. Without this a missing secret is found
+/// only when the first request that needs a token panics. Returns the problem as text.
+pub fn init_keys() -> Result<(), String> {
+    match std::env::var("JWT_SECRET") {
+        Ok(secret) if !secret.is_empty() => {
+            LazyLock::force(&KEYS);
+            Ok(())
+        }
+        Ok(_) => Err("JWT_SECRET is empty".to_string()),
+        Err(_) => Err("JWT_SECRET is not set".to_string()),
+    }
+}
+
 pub enum AuthError {
     InvalidToken,
     MissingToken,
@@ -93,13 +106,6 @@ impl Display for Claims {
     }
 }
 
-// BearerトークンからClaimsを抽出する関数
-pub async fn extract_bearer_token(
-    TypedHeader(Authorization(bearer)): TypedHeader<Authorization<Bearer>>,
-) -> Result<Claims, AuthError> {
-    validate_jwt(bearer.token()).map_err(|_| AuthError::InvalidToken)
-}
-
 // JWTトークン検証関数
 pub fn validate_jwt(token: &str) -> Result<Claims, jsonwebtoken::errors::Error> {
     let token_data = decode::<Claims>(token, &KEYS.decoding, &Validation::default())?;
@@ -115,7 +121,10 @@ where
     type Rejection = AuthError;
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         // 1. Cookie から access_token を取得（優先）
-        let jar = parts.extract::<axum_extra::extract::CookieJar>().await.unwrap();
+        let jar = parts
+            .extract::<axum_extra::extract::CookieJar>()
+            .await
+            .unwrap();
         if let Some(cookie) = jar.get("access_token") {
             return validate_jwt(cookie.value()).map_err(|_| AuthError::InvalidToken);
         }

@@ -31,6 +31,36 @@ pub struct Question {
     pub quality_status: Option<String>,
 }
 
+impl Question {
+    /// The question as learners see it: without the curation metadata (`generated_by`,
+    /// `dataset`, `quality_status`), which only the admin responses carry.
+    pub fn public(&self) -> PublicQuestion<'_> {
+        PublicQuestion {
+            id: &self.id,
+            level_id: self.level_id,
+            level_name: &self.level_name,
+            category_id: self.category_id.as_deref(),
+            category_name: &self.category_name,
+            sentence: &self.sentence,
+            prerequisites: self.prerequisites.as_deref(),
+            sub_questions: &self.sub_questions,
+        }
+    }
+}
+
+/// What the public question endpoints serialize.
+#[derive(Serialize, Debug)]
+pub struct PublicQuestion<'a> {
+    pub id: &'a str,
+    pub level_id: u32,
+    pub level_name: &'a str,
+    pub category_id: Option<&'a str>,
+    pub category_name: &'a str,
+    pub sentence: &'a str,
+    pub prerequisites: Option<&'a str>,
+    pub sub_questions: &'a [SubQuestion],
+}
+
 // QuestionのDeserializeトレイトの実装を拡張
 impl<'de> Deserialize<'de> for Question {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -108,4 +138,40 @@ pub struct SubQuestion {
     pub prerequisites: Option<String>,
     pub select_answer: Vec<SelectAnswer>,
     pub answer: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_view_omits_curation_metadata_and_keeps_the_rest() {
+        let question = Question {
+            id: "q1".to_string(),
+            level_id: 5,
+            level_name: "n5".to_string(),
+            category_id: Some("2".to_string()),
+            category_name: "漢字読み".to_string(),
+            sentence: "s".to_string(),
+            sub_questions: vec![SubQuestion::default()],
+            generated_by: Some("model".to_string()),
+            dataset: Some("set".to_string()),
+            quality_status: Some("approved".to_string()),
+            ..Default::default()
+        };
+
+        let public = serde_json::to_value(question.public()).unwrap();
+        let admin = serde_json::to_value(&question).unwrap();
+
+        for field in ["generated_by", "dataset", "quality_status"] {
+            assert!(public.get(field).is_none(), "{field}");
+            assert!(admin.get(field).is_some(), "{field}");
+        }
+        // Everything else is the same, so the frontend sees no difference.
+        let mut admin_rest = admin.as_object().unwrap().clone();
+        for field in ["generated_by", "dataset", "quality_status"] {
+            admin_rest.remove(field);
+        }
+        assert_eq!(public.as_object().unwrap(), &admin_rest);
+    }
 }

@@ -11,11 +11,13 @@ struct Question {
     id: String,                    // ドキュメントID（UUID）
     level_id: u32,                 // JLPTレベル (1=N1, 2=N2, ..., 5=N5)
     level_name: String,            // レベル表示名 ("N1"〜"N5")
-    category_id: Option<u32>,      // カテゴリID
+    category_id: Option<String>,   // カテゴリID ("2" など。数値で保存された行も文字列にする)
     category_name: String,         // カテゴリ名 ("文法", "語彙" 等)
     sentence: String,              // 問題文（大問）
     prerequisites: Option<String>, // 前提条件・文脈
-    generated_by: Option<String>,  // 生成に使用したGeminiモデル名
+    generated_by: Option<String>,  // 生成に使用したAIモデル名 (管理者API のみ返す)
+    dataset: Option<String>,       // 出題データセット名 (管理者API のみ返す)
+    quality_status: Option<String>, // 品質状態。出題中は全行 "approved" (管理者API のみ返す)
     sub_questions: Vec<SubQuestion>, // 小問リスト
 }
 
@@ -35,14 +37,17 @@ struct SubQuestion {
 
 **備考:**
 - `category_id` はString/Numberの混在に対応するカスタムデシリアライザを実装（パース失敗時はNone）
+- 出題は Firestore ではなく組み込みスナップショット (`data/questions.json.gz`) から行う。`level_name` はスナップショットでは小文字 (`n1`〜`n5`)。
+  承認済み (`quality_status: approved`) の1データセットだけを含み、テストで検査する。Firestore には出題から外した行も残る
+- 公開API (`/api/level/...`, `/api/questions/{id}`) は `generated_by` / `dataset` / `quality_status` を返さない
 - Firestoreの複合インデックスで `level_id` + `category_id` の絞り込みに対応
 - 投票データは `votes` コレクションで別途管理
 
 ---
 
-### `levels` コレクション
+### `levels` コレクション (旧: バックエンドは読まない)
 
-JLPTレベルマスタ。
+JLPTレベルマスタ。メタ情報は出題スナップショットから組み立てるため、現在は使っていない。
 
 ```rust
 struct Value {
@@ -53,9 +58,9 @@ struct Value {
 
 ---
 
-### `categories` コレクション
+### `categories` コレクション (旧: バックエンドは読まない)
 
-カテゴリマスタ。
+カテゴリマスタ。メタ情報は出題スナップショットから組み立てるため、現在は使っていない。
 
 ```rust
 struct CatValue {
@@ -108,6 +113,7 @@ struct Vote {
 
 ```rust
 struct UserAnswer {
+    id: String,                 // ドキュメントID (下記)
     user_id: String,            // ユーザーID
     question_id: String,        // 問題ID
     sub_question_id: u32,       // 小問ID
@@ -121,9 +127,45 @@ struct UserAnswer {
 ```
 
 **備考:**
-- ドキュメントIDは自動生成（auto_id）
+- ドキュメントIDは `{user_id}_{question_id}_{sub_question_id}`。同じ小問の誤答は上書き (upsert) される
+- 1ユーザーにつき最新200件まで残し、古いものは誤答のたびに消す
+- 問題が出題中にもFirestoreにもなくなった記録は、履歴の取得時に消す (問題の確認に失敗したときは消さない)
+- 管理者が問題を削除すると、その問題の記録も同じリクエストの中で消す
 - `user_id` + `answered_at` でユーザー別の回答履歴をソート取得
 - `is_correct` フィールドで不正解のみの絞り込みが可能
+
+### `user_stats` コレクション
+
+ユーザー別の累計。ドキュメントキーは `user_id`。回答のたびに読んで書き戻す
+(読み取りに失敗したときは書かない)。
+
+```rust
+struct UserStatsDoc {
+    user_id: String,
+    total_answers: u32,
+    total_correct: u32,
+    levels: HashMap<String, LevelStatsEntry>, // キーは "N1"〜"N5"
+}
+struct LevelStatsEntry {
+    total: u32,
+    correct: u32,
+    categories: HashMap<String, CategoryStatsEntry>, // キーはカテゴリ名
+}
+struct CategoryStatsEntry { total: u32, correct: u32 }
+```
+
+### `reports` コレクション
+
+ユーザーによる問題の報告。ドキュメントキーは `{question_id}_{user_id}`
+(同じユーザーの二重報告は ALREADY_EXISTS で検出し 409 を返す)。
+
+```rust
+struct QuestionReport {
+    question_id: String,
+    user_id: String,
+    reported_at: i64,   // Unixタイムスタンプ
+}
+```
 
 ---
 

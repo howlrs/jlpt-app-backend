@@ -13,11 +13,14 @@
 | 変数名 | 必須 | 説明 | デフォルト |
 |--------|------|------|-----------|
 | `PROJECT_ID` | Yes | Google Cloud プロジェクトID | - |
-| `JWT_SECRET` | Yes | JWT署名用シークレットキー | - |
+| `JWT_SECRET` | Yes | JWT署名用シークレットキー。未設定または空だと起動に失敗する | - |
 | `FRONTEND_URL` | No | CORS許可オリジン | `https://jlpt.howlrs.net` |
 | `PORT` | No | サーバーポート | 8080 |
 | `ADMIN_EMAILS` | No | 管理者メールアドレス（カンマ区切り） | - |
-| `QUESTION_DATASET` | No | 配信する問題データセット。`new_level_20260529` などを指定するとその dataset のみ配信。未設定または `legacy` で現行問題に戻す | `legacy` |
+| `SCHEDULER_SECRET` | No | `X-Scheduler-Secret` ヘッダ用の共有秘密。16文字未満は無効 (ヘッダ認証は常に拒否) | - |
+| `DISCORD_WEBHOOK_URL` | No | 品質監視レポートの通知先 (10秒でタイムアウト) | - |
+
+> **出題する問題:** 環境変数では切り替えない (`QUESTION_DATASET` は廃止済み)。出題は組み込みスナップショット `data/questions.json.gz` で決まり、承認済み (`quality_status: approved`) の1データセットだけを `jlpt-app-scripts` の curation で作る。スナップショットのテストが、承認済み以外の行や複数データセットの混在を検出する。
 
 > **注意:** サインアップは全てのユーザーに開放されています。`ADMIN_EMAILS` は管理者ロールの制御のみに使用されます。
 
