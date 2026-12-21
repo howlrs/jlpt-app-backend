@@ -128,9 +128,14 @@
   "sub_questions": [
     { "id": 1, "sentence": "...", "prerequisites": null,
       "select_answer": [{ "key": "1", "value": "..." }], "answer": "2" }
-  ]
+  ],
+  "audio": "https://storage.googleapis.com/jlpt-howlrs-audio/audio/v1/<id>-<hash>.mp3"
 }
 ```
+
+`audio` は聴解（課題理解・ポイント理解・概要理解）と発話（発話表現・即時応答）の問題にだけ付く、
+会話・場面説明・質問を読み上げた MP3。jlpt-app-scripts の `tools/tts_generate.py` が文面から一度だけ作り、
+スナップショットに載せる。文面が変わって音声が古くなった問題には付かない（キーごと省く）。
 
 ---
 
