@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use log::info;
+use log::{error, info};
 use rand::seq::SliceRandom;
 use serde::Deserialize;
 use serde_json::json;
@@ -28,6 +28,16 @@ pub struct QueryParams {
     limit: Option<u32>,
 }
 
+/// The number of questions a list returns when `limit` is not given.
+const DEFAULT_LIMIT: u32 = 10;
+/// The most questions a list returns, whatever `limit` asks for.
+const MAX_LIMIT: u32 = 50;
+
+/// The `limit` a list request gets: the default when it names none, at most `MAX_LIMIT`.
+fn resolve_limit(requested: Option<u32>) -> Option<u32> {
+    Some(requested.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT))
+}
+
 /// # get
 ///
 /// ## 概要
@@ -43,7 +53,7 @@ pub struct QueryParams {
 /// - `category_id`: カテゴリID (u32) - カテゴリを指定するID
 ///
 /// ## クエリ
-/// - `limit`: 取得する問題数 (u32) - 取得する問題数を指定する
+/// - `limit`: 取得する問題数 (u32) - 省略時は 10、上限は 50
 ///
 /// ## レスポンス
 /// ### 成功時
@@ -88,7 +98,7 @@ pub async fn get(
         );
     }
 
-    let questions = random_sample(questions, query_params.limit);
+    let questions = random_sample(questions, resolve_limit(query_params.limit));
     info!(
         "level_id: {}, category_id: {} -> result count: {}",
         path_params.level_id,
@@ -99,7 +109,9 @@ pub async fn get(
     response_handler(
         StatusCode::OK,
         "ok".to_string(),
-        Some(json!(questions)),
+        Some(json!(
+            questions.iter().map(|q| q.public()).collect::<Vec<_>>()
+        )),
         None,
     )
 }
@@ -120,7 +132,7 @@ pub async fn get_by_level(
         );
     }
 
-    let questions = balanced_sample(questions, query_params.limit);
+    let questions = balanced_sample(questions, resolve_limit(query_params.limit));
     info!(
         "level_id: {} -> random result count: {}",
         path_params.level_id,
@@ -130,7 +142,9 @@ pub async fn get_by_level(
     response_handler(
         StatusCode::OK,
         "ok".to_string(),
-        Some(json!(questions)),
+        Some(json!(
+            questions.iter().map(|q| q.public()).collect::<Vec<_>>()
+        )),
         None,
     )
 }
@@ -138,19 +152,27 @@ pub async fn get_by_level(
 /// GET /api/questions/{id}
 pub async fn get_by_id(Path(id): Path<String>, State(state): State<AppState>) -> impl IntoResponse {
     match state.find_question(&id).await {
-        Ok(Some(q)) => response_handler(StatusCode::OK, "ok".to_string(), Some(json!(q)), None),
+        Ok(Some(q)) => response_handler(
+            StatusCode::OK,
+            "ok".to_string(),
+            Some(json!(q.public())),
+            None,
+        ),
         Ok(None) => response_handler(
             StatusCode::NOT_FOUND,
             "Not Found".to_string(),
             None,
             Some("question not found".to_string()),
         ),
-        Err(e) => response_handler(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "error".to_string(),
-            None,
-            Some(e),
-        ),
+        Err(e) => {
+            error!("Failed to fetch question {}: {}", id, e);
+            response_handler(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "error".to_string(),
+                None,
+                Some("問題の取得に失敗しました".to_string()),
+            )
+        }
     }
 }
 
@@ -222,6 +244,15 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn list_limit_has_a_default_and_a_maximum() {
+        assert_eq!(resolve_limit(None), Some(DEFAULT_LIMIT));
+        assert_eq!(resolve_limit(Some(7)), Some(7));
+        assert_eq!(resolve_limit(Some(MAX_LIMIT)), Some(MAX_LIMIT));
+        assert_eq!(resolve_limit(Some(100_000)), Some(MAX_LIMIT));
+        assert_eq!(resolve_limit(Some(u32::MAX)), Some(MAX_LIMIT));
     }
 
     #[test]

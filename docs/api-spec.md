@@ -6,7 +6,7 @@
 |------|------|
 | トークン形式 | JWT (HS256) |
 | 送受信方式 | httpOnly Cookie (`access_token`) |
-| Cookie属性 | `HttpOnly; Secure; SameSite=Lax; Path=/api; Max-Age=86400` |
+| Cookie属性 | `HttpOnly; SameSite=Lax; Path=/api; Max-Age=86400`。`Secure` は `FRONTEND_URL` (未設定・不正なら `https://jlpt.howlrs.net`) が `https://` のときだけ付く |
 | 有効期限 | 24時間 |
 | Claims | `{ user_id, email, exp, role }` |
 | パスワードハッシュ | Argon2id |
@@ -20,7 +20,10 @@
 |------|------|
 | レート制限 | signin/signup: 5バースト/IP, evaluate: 10バースト/IP (tower_governor + SmartIpKeyExtractor) |
 | セキュリティヘッダー | X-Frame-Options: DENY, X-Content-Type-Options: nosniff, Strict-Transport-Security |
-| 入力バリデーション | メール形式、パスワード8〜128文字、vote enum型 (`good`/`bad` のみ) |
+| 入力バリデーション | メール形式 (Firestoreのドキュメントidに使えない文字 `/` などは不可)、パスワード8〜128**文字**、vote enum型 (`good`/`bad` のみ)、回答は選択肢のキーのみ |
+| レスポンス圧縮 | `Accept-Encoding` に応じて gzip / br で圧縮 |
+| エラー本文 | 内部のエラー文は返さない。詳細はログに残し、固定の日本語メッセージを返す |
+| 外部呼び出しの制限 | Firestore は1呼び出し10秒 (問合せの応答が止まった場合も)、Discord通知は10秒でタイムアウト |
 | ユーザー列挙防止 | 統一エラーメッセージ + ダミーArgon2比較（タイミング均一化） |
 | CORS | 単一オリジン (FRONTEND_URL) + allow_credentials(true) |
 
@@ -76,9 +79,9 @@
 
 | パラメータ | 型 | 必須 | 説明 |
 |-----------|-----|------|------|
-| `limit` | u32 | No | 取得件数上限。順序は常にランダムで、1回の応答に同じ問題は重複しない |
+| `limit` | u32 | No | 取得件数。**省略時は10、上限は50** (50より大きい値は50になる)。順序は常にランダムで、1回の応答に同じ問題は重複しない |
 
-**レスポンス:** `200 OK`
+**レスポンス:** `200 OK`。`data` は問題の配列 (形は下の「公開される問題の形」)。
 
 **エラー:** `404 Not Found`
 
@@ -99,9 +102,9 @@
 
 | パラメータ | 型 | 必須 | 説明 |
 |-----------|-----|------|------|
-| `limit` | u32 | No | 取得件数上限（指定時はランダム順） |
+| `limit` | u32 | No | 取得件数。**省略時は10、上限は50** (50より大きい値は50になる)。カテゴリを巡回して選ぶ |
 
-**レスポンス:** `200 OK`
+**レスポンス:** `200 OK`。`data` は問題の配列 (形は下の「公開される問題の形」)。
 
 **エラー:** `404 Not Found`
 
@@ -112,7 +115,22 @@
 問題を1件取得。出題スナップショットにあればそれを返し、なければ Firestore を読む
 （解答履歴に残っている、現在は出題していない問題のため）。
 
-**レスポンス:** `200 OK` / `404 Not Found`
+**レスポンス:** `200 OK` / `404 Not Found` / `500 Internal Server Error`
+
+**公開される問題の形:** 問題の取得 (上の3つ) は次のフィールドだけを返す。管理用のメタデータ
+(`generated_by`, `dataset`, `quality_status`) は含めない。管理者API (`/api/admin/...`) の `question` には含まれる。
+
+```json
+{
+  "id": "...", "level_id": 5, "level_name": "n5",
+  "category_id": "2", "category_name": "漢字読み",
+  "sentence": "...", "prerequisites": null,
+  "sub_questions": [
+    { "id": 1, "sentence": "...", "prerequisites": null,
+      "select_answer": [{ "key": "1", "value": "..." }], "answer": "2" }
+  ]
+}
+```
 
 ---
 
@@ -130,8 +148,10 @@
 
 | パラメータ | 型 | 必須 | 説明 |
 |-----------|-----|------|------|
-| `parent_id` | String | No | 問題ID（最大128文字） |
-| `child_id` | String | No | 小問ID（最大128文字） |
+| `parent_id` | String | Yes | 問題のID（最大128文字）。出題中の問題のほか、履歴から開ける出題外の問題も受け付ける |
+| `child_id` | String | Yes | その問題の小問ID (`sub_questions[].id`、数値) |
+
+**レスポンス:** `200 OK` / `400 Bad Request`（IDが長すぎる、存在しない問題、小問IDがその問題の小問でない） / `503 Service Unavailable`（問題の照会に失敗） / `500 Internal Server Error`
 
 ---
 
@@ -148,12 +168,12 @@
 ```
 
 **バリデーション:**
-- メール: 形式チェック（@, ドット, 最大254文字）
-- パスワード: 8〜128文字
+- メール: 形式チェック（@, ドット, 最大254文字）。メールはユーザーのドキュメントidになるため、`/` を含むなどidにできない文字列も不可
+- パスワード: 8〜128文字 (バイト数ではなく文字数)
 
 **レスポンス:** `200 OK`
 
-**エラー:** `400 Bad Request`（バリデーション失敗） / `500 Internal Server Error`
+**エラー:** `400 Bad Request`（バリデーション失敗） / `409 Conflict`（そのメールアドレスは登録済み。`error`: 「このメールアドレスは登録済みです」） / `500 Internal Server Error`
 
 ---
 
@@ -185,7 +205,7 @@
 
 `role` は管理者の場合のみ `"admin"`、一般ユーザーは `null`。
 
-**エラー:** `401 Unauthorized`（統一メッセージ: 「メールアドレスまたはパスワードが正しくありません」）
+**エラー:** `401 Unauthorized`（統一メッセージ: 「メールアドレスまたはパスワードが正しくありません」。ユーザーがいない場合も同じ） / `503 Service Unavailable`（ユーザー情報の読み取りに失敗。「認証処理に失敗しました」） / `500 Internal Server Error`
 
 ---
 
@@ -208,6 +228,12 @@ Cookie内のJWTを検証し、認証状態を返す。
 ```
 
 **エラー:** `401 Unauthorized`
+
+---
+
+#### `GET /api/private/health`
+
+ヘルスチェック (`/api/public/health` と同じ形)。
 
 ---
 
@@ -234,6 +260,8 @@ Cookieをクリアしてログアウト。
 }
 ```
 
+`selected_answer` はその小問の選択肢の `key` のどれか。
+
 **レスポンス:** `200 OK`
 ```json
 {
@@ -241,6 +269,10 @@ Cookieをクリアしてログアウト。
   "data": { "is_correct": false }
 }
 ```
+
+**エラー:** `400 Bad Request`（`selected_answer` が選択肢のキーでない） / `404 Not Found`（問題・小問がない） / `500 Internal Server Error`
+
+統計 (`user_stats`) を読めなかったときは、統計を書かずに (既存の累計を空の文書で上書きしないため) 誤答の記録だけ残し、`200` で採点結果を返す。
 
 ---
 
@@ -252,7 +284,10 @@ Cookieをクリアしてログアウト。
 
 | パラメータ | 型 | 必須 | 説明 |
 |-----------|-----|------|------|
-| `limit` | u32 | No | 取得件数上限（デフォルト: 50） |
+| `limit` | u32 | No | 取得件数上限（デフォルト: 50、最大: 200） |
+
+`limit` は重複を除いた後の件数に掛かる (同じ問題の小問が複数あっても1件)。出題中にも Firestore にもない問題の記録は
+削除されるが、問題の確認に失敗したときは何も削除せず、その問題を一覧に出さない。
 
 ---
 
@@ -287,7 +322,15 @@ Cookieをクリアしてログアウト。
 
 #### `GET /api/users/me/mistakes?limit=20`
 
-不正解回答の詳細一覧を取得。
+不正解回答の詳細一覧を取得。`limit` の最大は200。
+
+---
+
+#### `POST /api/questions/{id}/report`
+
+問題を報告する（Cookie認証必須）。同じユーザーの同じ問題への二重報告は `409 Conflict`（「既に報告済みです」）。
+
+**レスポンス:** `200 OK`（`{ "reported": true }`） / `404 Not Found`（問題がない） / `409 Conflict` / `500 Internal Server Error`
 
 ---
 
@@ -310,7 +353,11 @@ Cookieをクリアしてログアウト。
 問題詳細。
 
 #### `DELETE /api/admin/questions/{id}`
-問題削除。
+問題削除。Firestore の文書を消し、その問題への `user_answers` もリクエストの中で連鎖削除する。
+
+**レスポンス:** `200 OK`: `{ "deleted": "<id>", "user_answers_cleaned": 3, "user_answers_failed": 0 }`
+
+**エラー:** `409 Conflict`（出題中の問題。出題は組み込みスナップショットから行うため、Firestore から消しても出題され続ける。出題から外すには `jlpt-app-scripts` の curation で review patch `exclude: true` を作り、`publish_snapshot.sh` でスナップショットを作り直してデプロイする。連鎖削除もしない） / `500 Internal Server Error`（削除に失敗。連鎖削除もしない）
 
 #### `POST /api/admin/questions/bulk-delete`
 問題一括削除。
@@ -320,8 +367,34 @@ Cookieをクリアしてログアウト。
 { "ids": ["uuid1", "uuid2"] }
 ```
 
+重複したidは1件として数える。最大500件。1回に16件ずつ並行して削除する。
+
+**レスポンス:** `200 OK`: `{ "deleted": 2, "failed": 0, "user_answers_cleaned": 3, "user_answers_failed": 0 }`。
+`user_answers` の連鎖削除は、削除できた問題の分だけ行う。
+
+**エラー:** `400 Bad Request`（501件以上） / `409 Conflict`（出題中の問題が1件でも含まれる。何も削除しない） / `500 Internal Server Error`
+
+#### `GET /api/admin/reports`
+問題ごとの報告件数 (`[{ "question_id", "report_count" }]`、件数の降順)。件数の上限なしで全件を数える。
+
+#### `GET /api/admin/duplicates`
+Firestore の問題について、重複グループ数・削除できる小問数・スキップ数を返す。
+
 #### `POST /api/admin/monitor-quality`
-問題品質監視（Admin JWT または X-Scheduler-Secret ヘッダで認証）。
+問題品質監視（Admin JWT または X-Scheduler-Secret ヘッダで認証。`SCHEDULER_SECRET` は16文字以上、定数時間で比較）。
+クエリ `execute=true` で削除する。削除対象は、選択肢と正解が同じ**かつ問題文 (NFKC正規化) も同じ**もの
+(`duplicates_exact`) と品質異常の問題。選択肢と正解だけが同じで問題文が違うものは警告 (`duplicates_key_only`、削除しない)。
+削除は16件ずつ並行して行う。
+
+**エラー:** `401 Unauthorized`（認証失敗） / `400 Bad Request`（`level` が不正）
+
+---
+
+## エラーの形
+
+- ハンドラが返すエラー: `{ "message": "error", "error": "<日本語の固定メッセージ>" }`。成功は `{ "message": "...", "data": ... }`。
+- 認証エラー (`401` / `403`): `{ "code": <status>, "error": "<Invalid token | Forbidden>" }`。
+  管理者APIを一般ユーザーが呼ぶと `403 Forbidden`。
 
 ---
 

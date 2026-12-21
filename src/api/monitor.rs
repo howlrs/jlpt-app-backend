@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use axum::http::HeaderMap;
+use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use log::{info, warn};
 use serde::Deserialize;
 use serde_json::json;
@@ -10,8 +11,8 @@ use tokio_stream::StreamExt;
 
 use crate::{
     api::utils::response_handler,
-    common::dedup::{dedup_key, KeySkipReason, SubLike},
-    common::similarity::{normalized_similarity, DEFAULT_SIMILARITY_THRESHOLD},
+    common::dedup::{KeySkipReason, SubLike, dedup_key, normalize_text},
+    common::similarity::{DEFAULT_SIMILARITY_THRESHOLD, normalized_similarity},
     models::question::Question,
 };
 
@@ -22,15 +23,39 @@ pub struct MonitorQuery {
     pub threshold: Option<f64>,
 }
 
+/// SCHEDULER_SECRET はこの長さ未満なら使わない (空や短い値で通れてしまわないように)
+const MIN_SCHEDULER_SECRET_LEN: usize = 16;
+
+/// The configured scheduler secret, when it is long enough to be one.
+fn scheduler_secret() -> Option<String> {
+    std::env::var("SCHEDULER_SECRET")
+        .ok()
+        .filter(|secret| secret.len() >= MIN_SCHEDULER_SECRET_LEN)
+}
+
+/// Compare without stopping at the first differing byte. The length is not secret.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+/// Whether `provided` is the scheduler secret `expected`. A missing or too short
+/// `expected` matches nothing, an empty `provided` included.
+fn secret_matches(expected: Option<&str>, provided: &str) -> bool {
+    match expected {
+        Some(secret) if secret.len() >= MIN_SCHEDULER_SECRET_LEN => {
+            constant_time_eq(secret.as_bytes(), provided.as_bytes())
+        }
+        _ => false,
+    }
+}
+
 /// 認証チェック: AdminClaims JWT または X-Scheduler-Secret ヘッダ
 fn is_authorized(headers: &HeaderMap) -> bool {
     // 1. X-Scheduler-Secret ヘッダによる認証
-    if let Ok(secret) = std::env::var("SCHEDULER_SECRET") {
-        if let Some(header_val) = headers.get("x-scheduler-secret") {
-            if let Ok(val) = header_val.to_str() {
-                if val == secret {
-                    return true;
-                }
+    if let Some(header_val) = headers.get("x-scheduler-secret") {
+        if let Ok(val) = header_val.to_str() {
+            if secret_matches(scheduler_secret().as_deref(), val) {
+                return true;
             }
         }
     }
@@ -81,7 +106,7 @@ pub async fn monitor_quality(
                         "error".to_string(),
                         None,
                         Some("level は n1〜n5 を指定してください".to_string()),
-                    )
+                    );
                 }
             }
         }
@@ -100,6 +125,7 @@ pub async fn monitor_quality(
     let mut total_questions = 0usize;
     let mut total_sub_questions = 0usize;
     let mut total_exact = 0usize;
+    let mut total_key_only = 0usize;
     let mut total_similar = 0usize;
     let mut total_malformed = 0usize;
     let mut total_skipped_numeric = 0usize;
@@ -158,12 +184,8 @@ pub async fn monitor_quality(
                     }
                 }
 
-                let sentence = sub_q
-                    .sentence
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                // 全角・半角の違いで類似度が下がらないよう、NFKC 正規化してから比べる
+                let sentence = normalize_text(sub_q.sentence.as_deref().unwrap_or(""));
 
                 if !sentence.is_empty() {
                     category_groups
@@ -182,8 +204,12 @@ pub async fn monitor_quality(
 
         for q in &questions {
             let mut issues: Vec<String> = Vec::new();
-            let cat_id_num = q.category_id.as_deref().unwrap_or("0")
-                .parse::<u32>().unwrap_or(0);
+            let cat_id_num = q
+                .category_id
+                .as_deref()
+                .unwrap_or("0")
+                .parse::<u32>()
+                .unwrap_or(0);
 
             for sub_q in &q.sub_questions {
                 let sentence = sub_q.sentence.as_deref().unwrap_or("").trim();
@@ -204,10 +230,7 @@ pub async fn monitor_quality(
                 }
 
                 // 正解キー存在チェック
-                let answer_exists = sub_q
-                    .select_answer
-                    .iter()
-                    .any(|sa| sa.key == sub_q.answer);
+                let answer_exists = sub_q.select_answer.iter().any(|sa| sa.key == sub_q.answer);
                 if !answer_exists {
                     issues.push("正解キー不在".to_string());
                 }
@@ -244,60 +267,24 @@ pub async fn monitor_quality(
 
         // ─────────────────────────────────────────────────────────────
         // exact 重複検出: common::dedup::dedup_key (NFKC正規化 + 選択肢セット+正解 完全一致)
-        // レベル単位・全カテゴリ横断。delete 対象。
+        // に加えて、問題文 (NFKC正規化) も一致したものだけを delete 対象にする。
+        // レベル単位・全カテゴリ横断。キーだけ一致して問題文が違うものは警告 (key_only)。
         // ─────────────────────────────────────────────────────────────
-        let mut exact_details = Vec::new();
         let mut delete_ids: HashSet<String> = HashSet::new();
         delete_ids.extend(malformed_ids);
 
-        let mut skipped_numeric = 0usize;
-        let mut skipped_no_answer = 0usize;
-
-        // dedup_key -> (parent_id, sub_idx, sentence) の最初に出現したレコードを記録
-        let mut seen_keys: HashMap<String, (String, u32, String)> = HashMap::new();
-
-        for q in &questions {
-            for sub_q in &q.sub_questions {
-                let sub_like = SubLike {
-                    options: sub_q
-                        .select_answer
-                        .iter()
-                        .map(|sa| (sa.key.clone(), sa.value.clone()))
-                        .collect(),
-                    answer: sub_q.answer.clone(),
-                };
-
-                match dedup_key(*level_id, &sub_like) {
-                    Ok(key) => {
-                        let sentence = sub_q.sentence.as_deref().unwrap_or("").trim().to_string();
-                        if let Some((orig_id, orig_sub_idx, orig_sentence)) = seen_keys.get(&key) {
-                            exact_details.push(json!({
-                                "type": "exact",
-                                "dedup_key": key,
-                                "question_id_a": orig_id,
-                                "sub_id_a": orig_sub_idx,
-                                "sentence_a": orig_sentence,
-                                "question_id_b": q.id,
-                                "sub_id_b": sub_q.id,
-                                "sentence_b": sentence,
-                            }));
-                            delete_ids.insert(q.id.clone());
-                        } else {
-                            seen_keys.insert(key, (q.id.clone(), sub_q.id, sentence));
-                        }
-                    }
-                    Err(KeySkipReason::NumericPlaceholder) => {
-                        skipped_numeric += 1;
-                    }
-                    Err(KeySkipReason::AnswerNotInOptions) => {
-                        skipped_no_answer += 1;
-                    }
-                }
-            }
-        }
+        let ExactScan {
+            exact_details,
+            key_only_details,
+            delete_ids: exact_delete_ids,
+            skipped_numeric,
+            skipped_no_answer,
+        } = scan_exact_duplicates(*level_id, &questions);
+        delete_ids.extend(exact_delete_ids);
 
         let exact_count = exact_details.len();
         total_exact += exact_count;
+        total_key_only += key_only_details.len();
         total_skipped_numeric += skipped_numeric;
         total_skipped_no_answer += skipped_no_answer;
 
@@ -378,6 +365,7 @@ pub async fn monitor_quality(
             "questions": level_q_count,
             "sub_questions": level_sub_count,
             "duplicates_exact": exact_count,
+            "duplicates_key_only": key_only_details.len(),
             "duplicates_similar": similar_count,
             "malformed": malformed_details.len(),
             "skipped_numeric_placeholder": skipped_numeric,
@@ -385,6 +373,7 @@ pub async fn monitor_quality(
             "answer_distribution": dist,
             "categories": categories,
             "exact_details": exact_details,
+            "key_only_details": key_only_details,
             "similar_details": similar_details,
             "malformed_details": malformed_details,
         }));
@@ -401,23 +390,23 @@ pub async fn monitor_quality(
     };
 
     if execute && !unique_delete.is_empty() {
-        for qid in &unique_delete {
-            match db.delete("questions", qid).await {
-                Ok(_) => {
-                    deleted_count += 1;
-                    info!("削除: {}", qid);
-                }
-                Err(e) => warn!("削除失敗 {}: {}", qid, e),
-            }
+        let report = db.delete_many("questions", &unique_delete).await;
+        deleted_count = report.deleted.len();
+        for qid in &report.deleted {
+            info!("削除: {}", qid);
+        }
+        if !report.failed.is_empty() {
+            warn!("削除失敗 {}件: {:?}", report.failed.len(), report.failed);
         }
         info!("{}件削除完了", deleted_count);
     }
 
     info!(
-        "品質監視完了: questions={}, sub_questions={}, exact={}, similar={} (warn-only), malformed={}, skipped(numeric={}, no_answer={}), deleted={}",
+        "品質監視完了: questions={}, sub_questions={}, exact={}, key_only={} (warn-only), similar={} (warn-only), malformed={}, skipped(numeric={}, no_answer={}), deleted={}",
         total_questions,
         total_sub_questions,
         total_exact,
+        total_key_only,
         total_similar,
         total_malformed,
         total_skipped_numeric,
@@ -430,6 +419,7 @@ pub async fn monitor_quality(
             "total_questions": total_questions,
             "total_sub_questions": total_sub_questions,
             "duplicates_exact": total_exact,
+            "duplicates_key_only": total_key_only,
             "duplicates_similar": total_similar,
             "malformed": total_malformed,
             "skipped_numeric_placeholder": total_skipped_numeric,
@@ -437,7 +427,7 @@ pub async fn monitor_quality(
             "delete_targets": unique_delete.len(),
             "deleted": deleted_count,
             "executed": execute,
-            "dedup_logic": "common::dedup (NFKC + sorted options + answer)",
+            "dedup_logic": "common::dedup (NFKC + sorted options + answer) and the same NFKC sentence",
             "similar_policy": "warning only (not deleted)",
         },
         "levels": level_reports,
@@ -452,6 +442,91 @@ pub async fn monitor_quality(
         Some(response_data),
         None,
     )
+}
+
+/// What `scan_exact_duplicates` found in one level.
+#[derive(Default)]
+struct ExactScan {
+    /// Pairs with the same dedup key and the same (NFKC) sentence.
+    exact_details: Vec<serde_json::Value>,
+    /// Pairs with the same dedup key but a different sentence: the same options and answer
+    /// under another question. Reported as a warning, never deleted.
+    key_only_details: Vec<serde_json::Value>,
+    /// Parent ids of the later question of each exact pair.
+    delete_ids: HashSet<String>,
+    skipped_numeric: usize,
+    skipped_no_answer: usize,
+}
+
+/// Find the exact duplicates of one level. A duplicate needs the same dedup key (options and
+/// answer) and the same normalized sentence: the key alone also matches different questions
+/// that happen to offer the same choices.
+fn scan_exact_duplicates(level_id: u32, questions: &[Question]) -> ExactScan {
+    let mut scan = ExactScan::default();
+    // (dedup_key, normalized sentence) -> (parent_id, sub_id, sentence) of the first one
+    let mut seen_exact: HashMap<(String, String), (String, u32, String)> = HashMap::new();
+    // dedup_key -> the first one with that key
+    let mut seen_keys: HashMap<String, (String, u32, String)> = HashMap::new();
+
+    for q in questions {
+        for sub_q in &q.sub_questions {
+            let sub_like = SubLike {
+                options: sub_q
+                    .select_answer
+                    .iter()
+                    .map(|sa| (sa.key.clone(), sa.value.clone()))
+                    .collect(),
+                answer: sub_q.answer.clone(),
+            };
+
+            let key = match dedup_key(level_id, &sub_like) {
+                Ok(key) => key,
+                Err(KeySkipReason::NumericPlaceholder) => {
+                    scan.skipped_numeric += 1;
+                    continue;
+                }
+                Err(KeySkipReason::AnswerNotInOptions) => {
+                    scan.skipped_no_answer += 1;
+                    continue;
+                }
+            };
+
+            let sentence = sub_q.sentence.as_deref().unwrap_or("").trim().to_string();
+            let normalized = normalize_text(&sentence);
+            let entry = (key.clone(), normalized);
+            if let Some((orig_id, orig_sub_id, orig_sentence)) = seen_exact.get(&entry) {
+                scan.exact_details.push(json!({
+                    "type": "exact",
+                    "dedup_key": key,
+                    "question_id_a": orig_id,
+                    "sub_id_a": orig_sub_id,
+                    "sentence_a": orig_sentence,
+                    "question_id_b": q.id,
+                    "sub_id_b": sub_q.id,
+                    "sentence_b": sentence,
+                }));
+                scan.delete_ids.insert(q.id.clone());
+                continue;
+            }
+            seen_exact.insert(entry, (q.id.clone(), sub_q.id, sentence.clone()));
+
+            if let Some((orig_id, orig_sub_id, orig_sentence)) = seen_keys.get(&key) {
+                scan.key_only_details.push(json!({
+                    "type": "key_only",
+                    "dedup_key": key,
+                    "question_id_a": orig_id,
+                    "sub_id_a": orig_sub_id,
+                    "sentence_a": orig_sentence,
+                    "question_id_b": q.id,
+                    "sub_id_b": sub_q.id,
+                    "sentence_b": sentence,
+                }));
+            } else {
+                seen_keys.insert(key, (q.id.clone(), sub_q.id, sentence));
+            }
+        }
+    }
+    scan
 }
 
 /// Discord Webhookにレポートを送信
@@ -471,7 +546,9 @@ async fn notify_discord(data: &serde_json::Value) {
     let similar = summary["duplicates_similar"].as_u64().unwrap_or(0);
     let malformed = summary["malformed"].as_u64().unwrap_or(0);
     let skipped_numeric = summary["skipped_numeric_placeholder"].as_u64().unwrap_or(0);
-    let skipped_no_answer = summary["skipped_answer_not_in_options"].as_u64().unwrap_or(0);
+    let skipped_no_answer = summary["skipped_answer_not_in_options"]
+        .as_u64()
+        .unwrap_or(0);
     let deleted = summary["deleted"].as_u64().unwrap_or(0);
     let executed = summary["executed"].as_bool().unwrap_or(false);
 
@@ -569,9 +646,116 @@ async fn notify_discord(data: &serde_json::Value) {
         }]
     });
 
-    let client = reqwest::Client::new();
+    // 通知の失敗や遅延で、監視の結果を返せなくならないようにする
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            warn!("Discord通知のクライアント作成失敗: {}", e);
+            return;
+        }
+    };
     match client.post(&webhook_url).json(&embed).send().await {
         Ok(res) => info!("Discord通知送信: status={}", res.status()),
         Err(e) => warn!("Discord通知失敗: {}", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::question::{SelectAnswer, SubQuestion};
+
+    fn question(id: &str, sentence: &str, options: [&str; 4], answer: &str) -> Question {
+        Question {
+            id: id.to_string(),
+            level_id: 5,
+            sub_questions: vec![SubQuestion {
+                id: 1,
+                sentence: Some(sentence.to_string()),
+                select_answer: options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| SelectAnswer {
+                        key: (i + 1).to_string(),
+                        value: v.to_string(),
+                    })
+                    .collect(),
+                answer: answer.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn same_choices_with_different_sentences_are_not_deleted_as_duplicates() {
+        // n5 cat_15: two listening questions that share their four choices and answer.
+        let options = ["1000円", "1500円", "2000円", "2500円"];
+        let questions = vec![
+            question(
+                "q20",
+                "男の人は、くつはいくらだと聞きましたか。",
+                options,
+                "2",
+            ),
+            question(
+                "q23",
+                "男の人は、いくらのカバンを買いましたか。",
+                options,
+                "2",
+            ),
+        ];
+
+        let scan = scan_exact_duplicates(5, &questions);
+
+        assert!(scan.exact_details.is_empty());
+        assert!(scan.delete_ids.is_empty());
+        assert_eq!(scan.key_only_details.len(), 1);
+        assert_eq!(scan.key_only_details[0]["question_id_a"], "q20");
+        assert_eq!(scan.key_only_details[0]["question_id_b"], "q23");
+    }
+
+    #[test]
+    fn same_choices_and_same_sentence_are_deleted_even_when_widths_differ() {
+        let options = ["あ", "い", "う", "え"];
+        let questions = vec![
+            question("first", "ＡＢＣを読む。", options, "1"),
+            question("second", "ABCを読む。", options, "1"),
+        ];
+
+        let scan = scan_exact_duplicates(5, &questions);
+
+        assert_eq!(scan.exact_details.len(), 1);
+        assert!(scan.key_only_details.is_empty());
+        assert_eq!(
+            scan.delete_ids
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["second"]
+        );
+    }
+
+    #[test]
+    fn full_and_half_width_sentences_compare_as_equal_after_normalizing() {
+        let a = normalize_text("ＡＢＣ１２３　です");
+        let b = normalize_text("ABC123 です");
+        assert_eq!(normalized_similarity(&a, &b), 1.0);
+    }
+
+    #[test]
+    fn scheduler_secret_must_be_set_long_enough_and_equal() {
+        let secret = "0123456789abcdef";
+        assert!(secret_matches(Some(secret), secret));
+        assert!(!secret_matches(Some(secret), "0123456789abcdeg"));
+        assert!(!secret_matches(Some(secret), ""));
+        assert!(!secret_matches(Some(secret), "0123456789abcde"));
+        // An empty or short secret matches nothing, not even the same short value.
+        assert!(!secret_matches(Some(""), ""));
+        assert!(!secret_matches(Some("short"), "short"));
+        assert!(!secret_matches(None, ""));
     }
 }

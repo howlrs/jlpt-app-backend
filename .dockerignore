@@ -1,0 +1,9 @@
+# ビルドに要らないもの、入れてはいけないもの
+.env*
+.git
+.gitignore
+.dockerignore
+.gcloudignore
+/target
+success_*.json
+docs

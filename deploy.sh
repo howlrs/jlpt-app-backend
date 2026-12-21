@@ -26,6 +26,14 @@ echo "--- Pre-deploy: デプロイ先の確認 ---"
 SERVICE_URL=$("${GCLOUD[@]}" run services describe "${SERVICE_NAME}" --region="${REGION}" --format="value(status.url)")
 echo "  現在のサービス: ${SERVICE_URL}"
 
+# デプロイ前に、トラフィックを受けているリビジョンを控える (戻す先)
+PREV_REVISION=$("${GCLOUD[@]}" run services describe "${SERVICE_NAME}" --region="${REGION}" --format="value(status.traffic[0].revisionName)")
+if [ -z "${PREV_REVISION}" ]; then
+    echo "ERROR: 現在のリビジョンを取得できません。戻し先が分からないのでデプロイを中止します"
+    exit 1
+fi
+echo "  現在のリビジョン (戻し先): ${PREV_REVISION}"
+
 # 2. テスト (組み込む問題スナップショット data/questions.json.gz の整合性を含む)
 echo "--- Pre-deploy: cargo test ---"
 cargo test
@@ -49,9 +57,10 @@ if [ "${TOTAL}" -gt 0 ]; then
 else
     echo "ERROR: ${SERVICE_URL}/api/meta から問題数を取得できません"
     echo "  直前のリビジョンに戻す場合:"
-    echo "    gcloud run services update-traffic ${SERVICE_NAME} --region=${REGION} --project=${PROJECT_ID} --to-revisions=<前のリビジョン>=100"
+    echo "    gcloud --project=${PROJECT_ID} --account=${ACCOUNT} run services update-traffic ${SERVICE_NAME} --region=${REGION} --to-revisions=${PREV_REVISION}=100"
     exit 1
 fi
 
 echo ""
 echo "=== デプロイ完了: ${SERVICE_URL} ==="
+echo "戻す場合: gcloud --project=${PROJECT_ID} --account=${ACCOUNT} run services update-traffic ${SERVICE_NAME} --region=${REGION} --to-revisions=${PREV_REVISION}=100"

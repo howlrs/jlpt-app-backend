@@ -2,26 +2,27 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::{
+    Json,
     extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
-    Json,
 };
 use log::{error, info};
 use serde::Deserialize;
 use serde_json::json;
-use tokio_stream::StreamExt;
 
-use crate::common::dedup::{dedup_key, KeySkipReason, SubLike};
+use futures_util::{StreamExt, stream};
+
+use crate::common::dedup::{KeySkipReason, SubLike, dedup_key};
 
 use crate::{
     api::utils::response_handler,
-    common::state::AppState,
-    models::{
-        claim::AdminClaims,
-        evaluate::Vote,
-        question::Question,
+    common::{
+        database::{Database, unique_ids},
+        question_store::QuestionStore,
+        state::AppState,
     },
+    models::{claim::AdminClaims, evaluate::Vote, question::Question},
 };
 
 #[derive(Deserialize)]
@@ -52,7 +53,7 @@ pub async fn votes_summary(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "error".to_string(),
                 None,
-                Some(e.to_string()),
+                Some("投票の取得に失敗しました".to_string()),
             );
         }
     };
@@ -113,7 +114,7 @@ pub async fn bad_questions(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "error".to_string(),
                 None,
-                Some(e.to_string()),
+                Some("投票の取得に失敗しました".to_string()),
             );
         }
     };
@@ -142,14 +143,14 @@ pub async fn bad_questions(
     // 問題の本文をまとめて取得
     let ids: Vec<&str> = bad_entries.iter().map(|(id, _, _)| id.as_str()).collect();
     let questions = match state.find_questions(&ids).await {
-        Ok(questions) => questions,
+        Ok(lookup) => lookup.found,
         Err(e) => {
             error!("Failed to fetch questions: {}", e);
             return response_handler(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "error".to_string(),
                 None,
-                Some(e),
+                Some("問題の取得に失敗しました".to_string()),
             );
         }
     };
@@ -209,7 +210,7 @@ pub async fn question_detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "error".to_string(),
                 None,
-                Some(e),
+                Some("問題の取得に失敗しました".to_string()),
             );
         }
     };
@@ -231,13 +232,19 @@ pub async fn question_detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "error".to_string(),
                 None,
-                Some(e.to_string()),
+                Some("投票の取得に失敗しました".to_string()),
             );
         }
     };
 
-    let good = votes.iter().filter(|v| v.parent_id == path.id && v.vote == "good").count();
-    let bad = votes.iter().filter(|v| v.parent_id == path.id && v.vote == "bad").count();
+    let good = votes
+        .iter()
+        .filter(|v| v.parent_id == path.id && v.vote == "good")
+        .count();
+    let bad = votes
+        .iter()
+        .filter(|v| v.parent_id == path.id && v.vote == "bad")
+        .count();
 
     response_handler(
         StatusCode::OK,
@@ -253,48 +260,121 @@ pub async fn question_detail(
     )
 }
 
+/// 出題中の問題は Firestore から消しても出題され続ける (出題は組み込みスナップショットから)。
+/// 削除を受け付けず、除外の手順を案内する。
+const SERVED_QUESTION_MESSAGE: &str = "出題中の問題は削除できません。出題から外すには jlpt-app-scripts の curation で review patch (exclude: true) を作り、publish_snapshot.sh でスナップショットを作り直してデプロイしてください";
+
+/// The ids that are in the served set.
+fn served_ids<'a>(questions: &QuestionStore, ids: &'a [String]) -> Vec<&'a str> {
+    ids.iter()
+        .map(String::as_str)
+        .filter(|id| questions.by_id(id).is_some())
+        .collect()
+}
+
+/// The ids of the `user_answers` documents for this question, and how many reads failed.
+async fn user_answer_ids(db: &Database, question_id: &str) -> (Vec<String>, usize) {
+    let mut ids = Vec::new();
+    let mut read_errors = 0;
+    let qid = question_id.to_string();
+    match db
+        .client
+        .fluent()
+        .select()
+        .from("user_answers")
+        .filter(|q| {
+            q.field(firestore::path!(super::answers::UserAnswer::question_id))
+                .eq(qid.clone())
+        })
+        .obj::<super::answers::UserAnswer>()
+        .stream_query_with_errors()
+        .await
+    {
+        Ok(mut stream) => {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(answer) => ids.push(answer.id),
+                    Err(e) => {
+                        error!(
+                            "user_answers read failed for question {}: {}",
+                            question_id, e
+                        );
+                        read_errors += 1;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            error!(
+                "user_answers query failed for question {}: {}",
+                question_id, e
+            );
+            read_errors += 1;
+        }
+    }
+    (ids, read_errors)
+}
+
+/// How a cascade went.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CascadeReport {
+    cleaned: usize,
+    failed: usize,
+}
+
+/// 削除した問題への user_answers を消す。リクエストの中で行い、失敗は記録して数える。
+/// 呼ぶのは、問題の削除が成功した ID だけ。
+async fn cascade_user_answers(db: &Database, question_ids: &[String]) -> CascadeReport {
+    let lookups: Vec<(Vec<String>, usize)> = stream::iter(question_ids.iter().cloned())
+        .map(|qid| async move { user_answer_ids(db, &qid).await })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    let mut report = CascadeReport::default();
+    let mut answer_ids = Vec::new();
+    for (ids, read_errors) in lookups {
+        answer_ids.extend(ids);
+        report.failed += read_errors;
+    }
+    let deleted = db.delete_many("user_answers", &answer_ids).await;
+    report.cleaned = deleted.deleted.len();
+    report.failed += deleted.failed.len();
+    if report.cleaned > 0 || report.failed > 0 {
+        info!(
+            "問題削除に伴い user_answers {}件を連鎖削除 (失敗 {}件)",
+            report.cleaned, report.failed
+        );
+    }
+    report
+}
+
 /// DELETE /api/admin/questions/{id}
-/// 問題を削除する（関連するuser_answersも連鎖削除）
+/// 問題を削除する（関連するuser_answersも連鎖削除）。出題中の問題は 409 で断る。
 pub async fn delete_question(
     _admin: AdminClaims,
     Path(path): Path<QuestionPath>,
-    State(db): State<Arc<crate::common::database::Database>>,
+    State(state): State<AppState>,
 ) -> impl IntoResponse {
-    match db.delete("questions", &path.id).await {
-        Ok(_) => {
-            // 関連するuser_answersを非同期で連鎖削除
-            let db_clone = db.clone();
-            let qid = path.id.clone();
-            tokio::spawn(async move {
-                use tokio_stream::StreamExt;
-                if let Ok(mut stream) = db_clone
-                    .client
-                    .fluent()
-                    .select()
-                    .from("user_answers")
-                    .filter(|q| {
-                        q.field(firestore::path!(super::answers::UserAnswer::question_id)).eq(qid.clone())
-                    })
-                    .obj::<super::answers::UserAnswer>()
-                    .stream_query_with_errors()
-                    .await
-                {
-                    let mut cleaned = 0usize;
-                    while let Some(Ok(answer)) = stream.next().await {
-                        if let Ok(_) = db_clone.delete("user_answers", &answer.id).await {
-                            cleaned += 1;
-                        }
-                    }
-                    if cleaned > 0 {
-                        info!("問題削除に伴い user_answers {}件を連鎖削除", cleaned);
-                    }
-                }
-            });
+    if state.questions.by_id(&path.id).is_some() {
+        return response_handler(
+            StatusCode::CONFLICT,
+            "error".to_string(),
+            None,
+            Some(SERVED_QUESTION_MESSAGE.to_string()),
+        );
+    }
 
+    match state.db.delete("questions", &path.id).await {
+        Ok(_) => {
+            let cascade = cascade_user_answers(&state.db, std::slice::from_ref(&path.id)).await;
             response_handler(
                 StatusCode::OK,
                 "success".to_string(),
-                Some(json!({ "deleted": path.id })),
+                Some(json!({
+                    "deleted": path.id,
+                    "user_answers_cleaned": cascade.cleaned,
+                    "user_answers_failed": cascade.failed,
+                })),
                 None,
             )
         }
@@ -304,7 +384,7 @@ pub async fn delete_question(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "error".to_string(),
                 None,
-                Some(e),
+                Some("問題の削除に失敗しました".to_string()),
             )
         }
     }
@@ -312,10 +392,7 @@ pub async fn delete_question(
 
 /// GET /api/admin/stats
 /// 出題中の問題のレベル・カテゴリごとの統計と、レベルごとの投票数を返す
-pub async fn stats(
-    _admin: AdminClaims,
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+pub async fn stats(_admin: AdminClaims, State(state): State<AppState>) -> impl IntoResponse {
     // 全投票を取得
     let votes: Vec<Vote> = match state
         .db
@@ -334,7 +411,7 @@ pub async fn stats(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "error".to_string(),
                 None,
-                Some(e.to_string()),
+                Some("投票の取得に失敗しました".to_string()),
             );
         }
     };
@@ -347,14 +424,14 @@ pub async fn stats(
         .into_iter()
         .collect();
     let voted_questions = match state.find_questions(&voted).await {
-        Ok(questions) => questions,
+        Ok(lookup) => lookup.found,
         Err(e) => {
             error!("Failed to fetch voted questions: {}", e);
             return response_handler(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "error".to_string(),
                 None,
-                Some(e),
+                Some("問題の取得に失敗しました".to_string()),
             );
         }
     };
@@ -403,7 +480,10 @@ pub async fn stats(
                 })
                 .collect();
             cats.sort_by(|a, b| {
-                a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or(""))
+                a["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["name"].as_str().unwrap_or(""))
             });
 
             json!({
@@ -419,7 +499,10 @@ pub async fn stats(
         .collect();
 
     levels.sort_by(|a, b| {
-        a["level_id"].as_u64().unwrap_or(0).cmp(&b["level_id"].as_u64().unwrap_or(0))
+        a["level_id"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&b["level_id"].as_u64().unwrap_or(0))
     });
 
     response_handler(
@@ -478,22 +561,24 @@ pub async fn coverage_stats(
 
             let mut cats: Vec<serde_json::Value> = categories
                 .into_iter()
-                .map(|((cat_id, cat_name), (question_count, sub_question_count))| {
-                    let target = determine_target(&cat_name);
-                    let coverage_pct = if target > 0 {
-                        (sub_question_count as f64 / target as f64) * 100.0
-                    } else {
-                        0.0
-                    };
-                    json!({
-                        "category_id": cat_id,
-                        "category_name": cat_name,
-                        "question_count": question_count,
-                        "sub_question_count": sub_question_count,
-                        "target": target,
-                        "coverage_pct": (coverage_pct * 10.0).round() / 10.0,
-                    })
-                })
+                .map(
+                    |((cat_id, cat_name), (question_count, sub_question_count))| {
+                        let target = determine_target(&cat_name);
+                        let coverage_pct = if target > 0 {
+                            (sub_question_count as f64 / target as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        json!({
+                            "category_id": cat_id,
+                            "category_name": cat_name,
+                            "question_count": question_count,
+                            "sub_question_count": sub_question_count,
+                            "target": target,
+                            "coverage_pct": (coverage_pct * 10.0).round() / 10.0,
+                        })
+                    },
+                )
                 .collect();
             cats.sort_by(|a, b| {
                 a["category_id"]
@@ -531,63 +616,70 @@ pub struct BulkDeleteRequest {
     ids: Vec<String>,
 }
 
+/// One bulk delete takes at most this many distinct ids.
+const MAX_BULK_DELETE: usize = 500;
+
+/// The distinct ids of a bulk request, or an error when there are too many.
+fn bulk_delete_ids(ids: &[String]) -> Result<Vec<String>, String> {
+    let ids = unique_ids(ids);
+    if ids.len() > MAX_BULK_DELETE {
+        return Err(format!(
+            "一度に削除できるのは{}件までです ({}件指定されました)",
+            MAX_BULK_DELETE,
+            ids.len()
+        ));
+    }
+    Ok(ids)
+}
+
 /// POST /api/admin/questions/bulk-delete
-/// 問題を一括削除する（関連するuser_answersも連鎖削除）
+/// 問題を一括削除する（関連するuser_answersも連鎖削除）。
+/// 出題中の問題が 1 件でも含まれていれば、何も削除せず 409 で断る。
 pub async fn bulk_delete(
     _admin: AdminClaims,
-    State(db): State<Arc<crate::common::database::Database>>,
+    State(state): State<AppState>,
     Json(body): Json<BulkDeleteRequest>,
 ) -> impl IntoResponse {
-    let mut deleted: usize = 0;
-    let mut failed: usize = 0;
-
-    for id in &body.ids {
-        match db.delete("questions", id).await {
-            Ok(_) => deleted += 1,
-            Err(e) => {
-                error!("Failed to delete question {}: {}", id, e);
-                failed += 1;
-            }
+    let ids = match bulk_delete_ids(&body.ids) {
+        Ok(ids) => ids,
+        Err(message) => {
+            return response_handler(
+                StatusCode::BAD_REQUEST,
+                "error".to_string(),
+                None,
+                Some(message),
+            );
         }
+    };
+
+    let served = served_ids(&state.questions, &ids);
+    if !served.is_empty() {
+        let shown: Vec<&str> = served.iter().take(5).copied().collect();
+        return response_handler(
+            StatusCode::CONFLICT,
+            "error".to_string(),
+            None,
+            Some(format!(
+                "{} (出題中 {}件: {})",
+                SERVED_QUESTION_MESSAGE,
+                served.len(),
+                shown.join(", ")
+            )),
+        );
     }
 
-    // 関連するuser_answersを非同期で連鎖削除
-    let db_clone = db.clone();
-    let question_ids = body.ids.clone();
-    tokio::spawn(async move {
-        use tokio_stream::StreamExt;
-        let mut cleaned = 0usize;
-        for qid in &question_ids {
-            if let Ok(mut stream) = db_clone
-                .client
-                .fluent()
-                .select()
-                .from("user_answers")
-                .filter(|q| {
-                    q.field(firestore::path!(super::answers::UserAnswer::question_id)).eq(qid.clone())
-                })
-                .obj::<super::answers::UserAnswer>()
-                .stream_query_with_errors()
-                .await
-            {
-                while let Some(Ok(answer)) = stream.next().await {
-                    if let Ok(_) = db_clone.delete("user_answers", &answer.id).await {
-                        cleaned += 1;
-                    }
-                }
-            }
-        }
-        if cleaned > 0 {
-            info!("問題削除に伴い user_answers {}件を連鎖削除", cleaned);
-        }
-    });
+    let report = state.db.delete_many("questions", &ids).await;
+    // 削除できた問題の分だけ連鎖削除する。失敗した ID の学習履歴は残す。
+    let cascade = cascade_user_answers(&state.db, &report.deleted).await;
 
     response_handler(
         StatusCode::OK,
         "success".to_string(),
         Some(json!({
-            "deleted": deleted,
-            "failed": failed,
+            "deleted": report.deleted.len(),
+            "failed": report.failed.len(),
+            "user_answers_cleaned": cascade.cleaned,
+            "user_answers_failed": cascade.failed,
         })),
         None,
     )
@@ -607,7 +699,7 @@ pub async fn duplicates(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "error".to_string(),
                 None,
-                Some(e),
+                Some("問題の取得に失敗しました".to_string()),
             );
         }
     };
@@ -683,4 +775,38 @@ pub async fn duplicates(
         })),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::question::Question;
+
+    fn store() -> QuestionStore {
+        QuestionStore::new(vec![Question {
+            id: "served".to_string(),
+            ..Default::default()
+        }])
+    }
+
+    #[test]
+    fn served_ids_are_found_among_the_requested_ids() {
+        let ids = vec!["old".to_string(), "served".to_string()];
+        assert_eq!(served_ids(&store(), &ids), vec!["served"]);
+        assert!(served_ids(&store(), &["old".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn bulk_ids_are_deduplicated_and_capped() {
+        let ids: Vec<String> = ["a", "b", "a"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(bulk_delete_ids(&ids).unwrap(), vec!["a", "b"]);
+
+        let many: Vec<String> = (0..=MAX_BULK_DELETE).map(|i| format!("q{i}")).collect();
+        assert!(bulk_delete_ids(&many).is_err());
+        // Repeats do not count towards the cap.
+        let repeated: Vec<String> = (0..MAX_BULK_DELETE * 2)
+            .map(|i| format!("q{}", i % 3))
+            .collect();
+        assert_eq!(bulk_delete_ids(&repeated).unwrap().len(), 3);
+    }
 }
